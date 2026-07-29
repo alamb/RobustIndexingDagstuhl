@@ -14,7 +14,15 @@
 //! polling the same `DataSourceExec` metrics the final report reads --
 //! they're updated in place as the scan proceeds, so re-reading them
 //! mid-execution is safe.
+//!
+//! `SELECT DISTINCT <field> FROM <table>` is special-cased: if every input
+//! file has a `distinct_values` index embedded for that field (see
+//! `ingest --distinct-index-field` and `../index.rs`), it's answered
+//! straight from those embedded indexes -- no row group data (or even a
+//! DataFusion session) is touched at all. Anything else falls through to
+//! the normal DataFusion path above.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,6 +47,8 @@ use datafusion_variant::{
 use indicatif::{ProgressBar, ProgressStyle};
 use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 use parquet::file::reader::{FileReader, SerializedFileReader};
+
+use crate::index;
 
 /// Name of the top-level Variant column `ingest` writes each record into.
 const VARIANT_COLUMN: &str = "record";
@@ -111,6 +121,31 @@ pub fn run(args: QueryArgs) -> Result<()> {
             sql
         }
     };
+
+    if let Some(field) = parse_select_distinct(&sql, &args.table) {
+        let start = Instant::now();
+        match try_distinct_index_query(&files, &field)? {
+            Some(values) => {
+                println!("Query: {sql}\n");
+                println!(
+                    "Served from the embedded distinct-values index for '{field}' -- \
+                     no row groups scanned.\n"
+                );
+                for value in &values {
+                    println!("  {value}");
+                }
+                println!();
+                print_index_report(input_files, input_rows, values.len(), start.elapsed());
+                return Ok(());
+            }
+            None => {
+                println!(
+                    "No embedded distinct-values index for '{field}' on all {input_files} \
+                     input file(s) -- falling back to a full scan.\n"
+                );
+            }
+        }
+    }
 
     // DataFusion's own Parquet schema inference (used by `CREATE EXTERNAL
     // TABLE`/`ListingTable`) drops the custom Arrow extension type metadata
@@ -191,7 +226,63 @@ fn example_queries(table: &str) -> Vec<(&'static str, String)> {
                  ORDER BY time_us DESC LIMIT 20"
             ),
         ),
+        (
+            "distinct-kind",
+            format!("SELECT DISTINCT kind FROM {table}"),
+        ),
     ]
+}
+
+/// Recognize `SELECT DISTINCT <field> FROM <table>` (optionally with a
+/// trailing `;`), so it can be served straight from an embedded
+/// distinct-values index instead of a normal scan. Anything else (extra
+/// clauses, multiple columns, a different shape entirely, ...) returns
+/// `None` and falls through to the regular DataFusion path.
+fn parse_select_distinct(sql: &str, table: &str) -> Option<String> {
+    let cleaned = sql.trim().trim_end_matches(';').trim();
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    let [select, distinct, field, from, from_table] = tokens[..] else {
+        return None;
+    };
+    if select.eq_ignore_ascii_case("select")
+        && distinct.eq_ignore_ascii_case("distinct")
+        && from.eq_ignore_ascii_case("from")
+        && from_table.eq_ignore_ascii_case(table)
+    {
+        Some(field.to_string())
+    } else {
+        None
+    }
+}
+
+/// Try to answer `SELECT DISTINCT <field> FROM <table>` purely from each
+/// input file's embedded distinct-values index, without opening any row
+/// group data. Returns `None` if any input file is missing the index for
+/// `field`, so the caller can fall back to a normal scan.
+fn try_distinct_index_query(files: &[PathBuf], field: &str) -> Result<Option<Vec<String>>> {
+    let mut values: BTreeSet<String> = BTreeSet::new();
+    for file in files {
+        match index::read_distinct_values_index(file, field)? {
+            Some(file_values) => values.extend(file_values),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(values.into_iter().collect()))
+}
+
+/// Report for a query served entirely from an embedded index: no row groups
+/// (or even files, beyond their footers) were scanned. Shaped like
+/// `print_report`'s output so the two are directly comparable.
+fn print_index_report(input_files: usize, input_rows: u64, rows_returned: usize, elapsed: Duration) {
+    println!("Input files: {}", format_count(input_files as u64));
+    println!("Input files after pruning: {}", format_count(0));
+    println!("Rows pruned: {}", format_count(input_rows));
+    println!("Input rows: {}", format_count(input_rows));
+    println!("Rows scanned: {}", format_count(0));
+    println!("Rows filtered: {}", format_count(0));
+    println!();
+    println!("Rows returned: {}", format_count(rows_returned as u64));
+    println!("Query latency: {elapsed:.2?}");
 }
 
 async fn run_query(

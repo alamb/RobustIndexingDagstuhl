@@ -111,6 +111,27 @@ cargo run -- ingest \
   --limit 5000 --batch-size 1000
 ```
 
+### Build a distinct-values index on a field
+
+`--distinct-index-field` embeds a field's distinct-values index into the
+output Parquet file's footer -- one file's worth of distinct values, right
+next to the row groups they're drawn from -- following the pattern from
+[Embedding User-Defined Indexes in Apache Parquet Files](https://datafusion.apache.org/blog/2025/07/14/user-defined-parquet-indexes/).
+It's the first of what should grow into a small family of embedded index
+kinds (see `src/index.rs`); today it only supports Utf8 fields among the
+known shreddable fields (see `--list-shred-fields`):
+
+```bash
+cargo run --release -- ingest \
+  --input file_0001.json.gz \
+  --output /tmp/bsky.parquet \
+  --distinct-index-field kind
+```
+
+Pass it more than once to index multiple fields. `query`'s `SELECT DISTINCT
+<field> FROM <table>` reads this index back to answer the query without
+scanning any row group data -- see the Query CLI section below.
+
 ### Other flags
 
 - `--batch-size <N>` — records per Arrow RecordBatch / Parquet write (default 8192)
@@ -226,6 +247,42 @@ directly as plain columns (e.g. `commit.collection = '...'`), which -- unlike
 `variant_get` -- is eligible for real pruning once indexes/statistics exist.
 
 Run `cargo run -- query --help` for the full list of flags.
+
+### `SELECT DISTINCT <field>` from an embedded index
+
+If every input file was ingested with `--distinct-index-field <field>` (see
+above), `SELECT DISTINCT <field> FROM <table>` is answered straight from
+each file's embedded index -- no row group data is scanned at all:
+
+```bash
+cargo run --release -- query --input /tmp/bsky_dir --query "SELECT DISTINCT kind FROM bsky"
+```
+
+```
+Query: SELECT DISTINCT kind FROM bsky
+
+Served from the embedded distinct-values index for 'kind' -- no row groups scanned.
+
+  commit
+  identity
+  account
+
+Input files: 1
+Input files after pruning: 0
+Rows pruned: 1,000,000
+Input rows: 1,000,000
+Rows scanned: 0
+Rows filtered: 0
+
+Rows returned: 3
+Query latency: 1.2ms
+```
+
+If any input file is missing the index for that field, this falls back to a
+normal (unindexed) scan instead, same as any other query. This is currently
+special-cased in `query.rs` rather than going through a general DataFusion
+`TableProvider`/pruning integration -- see `src/index.rs` for the embedding
+format shared with `ingest`.
 
 ## REPL
 

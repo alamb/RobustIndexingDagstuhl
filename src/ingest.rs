@@ -618,7 +618,9 @@ fn print_aggregate_summary(
         let names: Vec<_> = shred_fields.iter().map(|f| f.path).collect();
         println!("Shredded fields: {}", names.join(", "));
     }
-    if !index_fields.is_empty() {
+    if index_fields.is_empty() {
+        println!("Distinct-values indexes: none");
+    } else {
         let names: Vec<_> = index_fields.iter().map(|f| f.path).collect();
         println!("Distinct-values indexes: {}", names.join(", "));
     }
