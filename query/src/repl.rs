@@ -153,7 +153,7 @@ pub async fn run(args: ReplArgs) -> Result<()> {
     env_logger::init();
 
     if !args.quiet {
-        println!("DataFusion CLI v{DATAFUSION_CLI_VERSION} (+ datafusion-variant)");
+        println!("rid (Robust Indexing CLI) v1.0 (+ datafusion-variant)");
     }
 
     if let Some(ref path) = args.data_path {
