@@ -1,3 +1,4 @@
+mod histogram;
 mod ingest;
 mod query;
 
@@ -18,6 +19,9 @@ enum Command {
     /// Run a SQL query against a directory of ingested Parquet files and
     /// report how many files/rows were scanned vs. pruned.
     Query(query::QueryArgs),
+    /// Print a histogram of field presence and JSON type across a
+    /// line-by-line JSON dataset.
+    Histogram(histogram::HistogramArgs),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -25,5 +29,6 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Ingest(args) => ingest::run(args),
         Command::Query(args) => query::run(args),
+        Command::Histogram(args) => histogram::run(args),
     }
 }
