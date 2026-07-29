@@ -1,8 +1,11 @@
 //! Stage 1.5: run a SQL query against a directory of ingested Parquet files
 //! and report how many files/rows were scanned vs. pruned.
 //!
-//! The Variant column written by `ingest` is named `record`; nested and
-//! unshredded fields are read back with `variant_get(record, '<path>',
+//! `ingest`'s shredded fields (`did`, `time_us`, `kind`, `commit.*`) are
+//! ordinary top-level/struct columns and can be queried directly, e.g.
+//! `commit.collection = '...'`. Anything else -- unshredded or evolving
+//! fields, like `commit.record.text` -- only lives in the full Variant
+//! column, `record`, and is read back with `variant_get(record, '<path>',
 //! '<arrow type>')` from `datafusion-variant` (see `../query` for a fuller
 //! reference REPL wired up with the same UDFs).
 //!
@@ -43,13 +46,17 @@ const VARIANT_COLUMN: &str = "record";
 #[derive(Args)]
 pub struct QueryArgs {
     /// Directory containing the input Parquet files to query
-    #[arg(long, required_unless_present = "list_examples")]
-    input: Option<PathBuf>,
+    #[arg(long, default_value = "bsky")]
+    input: PathBuf,
 
-    /// SQL query to run (table name: --table). If omitted, runs a built-in
-    /// example query -- see --list-examples for the full set.
-    #[arg(long)]
+    /// SQL query to run (table name: --table)
+    #[arg(long, conflicts_with = "example")]
     query: Option<String>,
+
+    /// Run the Nth built-in example query instead of --query (1-based; see
+    /// --list-examples). Defaults to 1 if neither --query nor --example is given.
+    #[arg(long, value_name = "N", conflicts_with = "query")]
+    example: Option<usize>,
 
     /// Name the input directory is registered under as a SQL table
     #[arg(long, default_value = "bsky")]
@@ -63,13 +70,13 @@ pub struct QueryArgs {
 pub fn run(args: QueryArgs) -> Result<()> {
     if args.list_examples {
         println!("Example queries (table name: {}):\n", args.table);
-        for (name, sql) in example_queries(&args.table) {
-            println!("  {name}:\n    {sql}\n");
+        for (i, (name, sql)) in example_queries(&args.table).into_iter().enumerate() {
+            println!("  {}. {name}:\n     {sql}\n", i + 1);
         }
         return Ok(());
     }
 
-    let input = args.input.expect("required unless --list-examples");
+    let input = args.input;
     if !input.is_dir() {
         bail!("--input {} is not a directory", input.display());
     }
@@ -84,8 +91,23 @@ pub fn run(args: QueryArgs) -> Result<()> {
     let sql = match args.query {
         Some(sql) => sql,
         None => {
-            let (name, sql) = example_queries(&args.table).remove(0);
-            println!("No --query given; running example query '{name}':\n");
+            let n = args.example.unwrap_or(1);
+            let examples = example_queries(&args.table);
+            let index = n
+                .checked_sub(1)
+                .filter(|&i| i < examples.len())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--example {n} is out of range: there are {} example queries (see --list-examples)",
+                        examples.len()
+                    )
+                })?;
+            let (name, sql) = examples.into_iter().nth(index).unwrap();
+            if args.example.is_some() {
+                println!("Running example query {n} ('{name}'):\n");
+            } else {
+                println!("No --query given; running example query {n} ('{name}'):\n");
+            }
             sql
         }
     };
@@ -148,25 +170,24 @@ fn example_queries(table: &str) -> Vec<(&'static str, String)> {
             "text-search",
             format!(
                 "SELECT * FROM {table} \
-                 WHERE variant_get({col}, 'commit.collection', 'Utf8') = 'app.bsky.feed.post' \
+                 WHERE commit.collection = 'app.bsky.feed.post' \
                    AND variant_get({col}, 'commit.record.text', 'Utf8') LIKE '%hello%' \
-                   AND variant_get({col}, 'time_us', 'Int64') > 1690000000000000"
+                   AND time_us > 1690000000000000"
             ),
         ),
         (
             "collection-counts",
             format!(
-                "SELECT variant_get({col}, 'commit.collection', 'Utf8') AS collection, count(*) AS n \
+                "SELECT commit.collection AS collection, count(*) AS n \
                  FROM {table} GROUP BY collection ORDER BY n DESC"
             ),
         ),
         (
             "recent-posts",
             format!(
-                "SELECT variant_get({col}, 'did', 'Utf8') AS did, \
-                        variant_get({col}, 'time_us', 'Int64') AS time_us \
+                "SELECT did, time_us \
                  FROM {table} \
-                 WHERE variant_get({col}, 'commit.collection', 'Utf8') = 'app.bsky.feed.post' \
+                 WHERE commit.collection = 'app.bsky.feed.post' \
                  ORDER BY time_us DESC LIMIT 20"
             ),
         ),

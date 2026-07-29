@@ -3748,6 +3748,7 @@ dependencies = [
  "parquet-variant",
  "parquet-variant-compute",
  "query",
+ "serde",
  "serde_json",
  "tokio",
 ]

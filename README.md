@@ -39,39 +39,13 @@ cargo run --release -- ingest \
   --output /tmp/bsky.parquet
 ```
 
-This outputs a Parquet file with the default set of shredded fields (see below).
-The `record` column always holds the complete, untouched record as a Variant;
-`--shred-fields` additionally extracts each requested field into its own
-plain top-level column (dotted paths like `commit.rev` are grouped into a
-nested `commit` struct column) so they get ordinary Parquet statistics and
-predicate/row-group pruning, at the cost of storing that data twice:
-```
-Wrote 1000000 rows to /tmp/bsky.parquet
-File size: 182.77 MB
-Shredded fields: did, time_us, kind, commit.rev, commit.operation, commit.collection, commit.rkey, commit.cid
-
-Per-column compressed size:
-  record.value                                                 125.69 MB
-  commit.cid                                                   30.63 MB
-  did                                                          11.79 MB
-  commit.rkey                                                  5.40 MB
-  commit.rev                                                   4.99 MB
-  time_us                                                      2.20 MB
-  row_id                                                       1.22 MB
-  record.metadata                                              423.47 KB
-  commit.collection                                            257.23 KB
-  commit.operation                                             75.49 KB
-  kind                                                         14.82 KB
-```
 
 ## Convert all files to Parquet
 
-`--input` also accepts a directory: every `*.gz` file in it is ingested, and since there's more
-than one input file, `--output` becomes a directory too (created if it doesn't already exist),
-gaining one same-named `.parquet` file per input file:
+`--input` also accepts a directory:
 
 ```bash
-mkdir -p bsky_parquet
+mkdir -p bsky
 cargo run --release -- ingest --input bsky_json --output bsky_parquet
 ```
 

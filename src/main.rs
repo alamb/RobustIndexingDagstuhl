@@ -1,4 +1,5 @@
 mod histogram;
+mod index;
 mod ingest;
 mod query;
 
