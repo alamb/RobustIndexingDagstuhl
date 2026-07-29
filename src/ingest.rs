@@ -173,7 +173,7 @@ pub fn run(args: IngestArgs) -> Result<()> {
     );
     overall.set_prefix("overall");
 
-    let (mut stats, mut failed, ok_count) = std::thread::scope(|scope| -> Result<_> {
+    let (stats, failed, ok_count) = std::thread::scope(|scope| -> Result<_> {
         for _ in 0..num_workers {
             let tx = tx.clone();
             let queue = &queue;
@@ -231,7 +231,6 @@ pub fn run(args: IngestArgs) -> Result<()> {
         Ok((stats, failed, ok_count))
     })?;
     overall.finish_and_clear();
-    let _ = &mut stats; // silence unused-mut across the branches below
 
     print_aggregate_summary(&output, &stats, &shred_fields, &index_fields, ok_count, input_files.len());
 
