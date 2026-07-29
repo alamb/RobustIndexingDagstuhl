@@ -208,7 +208,7 @@ pub fn run(args: IngestArgs) -> Result<()> {
         drop(tx);
 
         let mut stats = AggregateStats::default();
-        let mut failed: Vec<PathBuf> = Vec::new();
+        let mut failed: Vec<(PathBuf, String)> = Vec::new();
         let mut ok_count = 0usize;
         for (input_file, output_file, result) in rx {
             match result {
@@ -217,17 +217,19 @@ pub fn run(args: IngestArgs) -> Result<()> {
                     ok_count += 1;
                 }
                 Err(e) => {
-                    eprintln!("Error ingesting {}: {e:#}", input_file.display());
+                    // Plain eprintln! here gets clobbered by the progress bars'
+                    // redraws; multi.println() prints above them instead.
+                    let _ = multi.println(format!("Error ingesting {}: {e:#}", input_file.display()));
                     // don't leave a truncated/invalid .parquet file behind for a
                     // failed input -- the ArrowWriter may already have created
                     // one and written a header before hitting the error.
                     let _ = std::fs::remove_file(&output_file);
-                    failed.push(input_file);
+                    failed.push((input_file, format!("{e:#}")));
                 }
             }
             overall.inc(1);
         }
-        failed.sort();
+        failed.sort_by(|a, b| a.0.cmp(&b.0));
         Ok((stats, failed, ok_count))
     })?;
     overall.finish_and_clear();
@@ -236,8 +238,8 @@ pub fn run(args: IngestArgs) -> Result<()> {
 
     if !failed.is_empty() {
         println!("\n{} file(s) failed to ingest:", failed.len());
-        for path in &failed {
-            println!("  {}", path.display());
+        for (path, error) in &failed {
+            println!("  {}: {error}", path.display());
         }
         bail!("{} of {} input files failed to ingest", failed.len(), input_files.len());
     }
