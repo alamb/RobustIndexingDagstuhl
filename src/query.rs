@@ -5,6 +5,12 @@
 //! unshredded fields are read back with `variant_get(record, '<path>',
 //! '<arrow type>')` from `datafusion-variant` (see `../query` for a fuller
 //! reference REPL wired up with the same UDFs).
+//!
+//! Before executing, the query's (tree-style) physical plan is printed via
+//! `EXPLAIN`. While it runs, a progress bar tracks rows/files scanned by
+//! polling the same `DataSourceExec` metrics the final report reads --
+//! they're updated in place as the scan proceeds, so re-reading them
+//! mid-execution is safe.
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -14,8 +20,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use datafusion::arrow::datatypes::Schema;
+use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::error::DataFusionError;
-use datafusion::logical_expr::ScalarUDF;
+use datafusion::execution::context::SessionConfig;
+use datafusion::logical_expr::{ExplainFormat, ScalarUDF};
 use datafusion::physical_plan::metrics::MetricValue;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanVisitor, accept};
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
@@ -25,6 +33,7 @@ use datafusion_variant::{
     VariantNormalizeUdf, VariantObjectConstruct, VariantObjectDelete, VariantObjectInsert,
     VariantObjectKeys, VariantPretty, VariantToJsonUdf,
 };
+use indicatif::{ProgressBar, ProgressStyle};
 use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 
@@ -172,7 +181,10 @@ async fn run_query(
     input_files: usize,
     input_rows: u64,
 ) -> Result<()> {
-    let ctx = SessionContext::new();
+    let mut session_config = SessionConfig::new();
+    // Render EXPLAIN output as a tree rather than the default indented form.
+    session_config.options_mut().explain.format = ExplainFormat::Tree;
+    let ctx = SessionContext::new_with_config(session_config);
     register_variant_udfs(&ctx);
 
     let location = input.canonicalize().unwrap_or_else(|_| input.to_path_buf());
@@ -186,18 +198,46 @@ async fn run_query(
 
     println!("Query: {sql}\n");
 
+    let explain_batches = ctx
+        .sql(&format!("EXPLAIN {sql}"))
+        .await
+        .context("planning EXPLAIN")?
+        .collect()
+        .await
+        .context("running EXPLAIN")?;
+    println!(
+        "{}",
+        pretty_format_batches(&explain_batches).context("formatting EXPLAIN output")?
+    );
+    println!();
+
     let start = Instant::now();
     let df = ctx.sql(sql).await.context("planning query")?;
     let physical_plan = df
         .create_physical_plan()
         .await
         .context("creating physical plan")?;
+
+    let progress = build_progress_bar(input_files, input_rows)?;
+    let poll_plan = Arc::clone(&physical_plan);
+    let poll_progress = progress.clone();
+    let poll_task = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            update_progress(&poll_plan, &poll_progress, input_files, input_rows);
+        }
+    });
+
     let task_ctx = ctx.task_ctx();
-    let batches =
-        datafusion::physical_plan::collect(Arc::clone(&physical_plan), task_ctx)
-            .await
-            .context("executing query")?;
+    let batches_result =
+        datafusion::physical_plan::collect(Arc::clone(&physical_plan), task_ctx).await;
+    poll_task.abort();
+    let batches = batches_result.context("executing query")?;
     let elapsed = start.elapsed();
+
+    // One last snapshot in case execution finished between poll ticks.
+    update_progress(&physical_plan, &progress, input_files, input_rows);
+    progress.finish_and_clear();
 
     let output_rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
 
@@ -209,6 +249,41 @@ async fn run_query(
     print_report(input_files, input_rows, &scan_metrics, output_rows, elapsed);
 
     Ok(())
+}
+
+/// Build the progress bar shown while the query executes: the bar itself
+/// tracks rows scanned (the more granular signal), with the file count
+/// shown alongside as a message.
+fn build_progress_bar(input_files: usize, input_rows: u64) -> Result<ProgressBar> {
+    let progress = ProgressBar::new(input_rows);
+    progress.set_style(
+        ProgressStyle::with_template(
+            "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] rows {pos}/{len} -- {msg}",
+        )
+        .context("building progress bar style")?
+        .progress_chars("#>-"),
+    );
+    progress.set_message(format!("files 0/{input_files}"));
+    Ok(progress)
+}
+
+/// Re-read the `DataSourceExec` scan metrics from the (still executing)
+/// physical plan and reflect the current rows/files scanned in `progress`.
+fn update_progress(
+    plan: &Arc<dyn ExecutionPlan>,
+    progress: &ProgressBar,
+    input_files: usize,
+    input_rows: u64,
+) {
+    let mut metrics = ScanMetrics::default();
+    if accept(plan.as_ref(), &mut metrics).is_err() {
+        return;
+    }
+    progress.set_position(metrics.rows_scanned.min(input_rows));
+    progress.set_message(format!(
+        "files {}/{input_files}",
+        metrics.files_matched.min(input_files as u64)
+    ));
 }
 
 fn register_variant_udfs(ctx: &SessionContext) {
@@ -235,10 +310,18 @@ fn register_variant_udfs(ctx: &SessionContext) {
 }
 
 /// Rows/files actually visited by the Parquet scan, gathered from the
-/// physical plan's `DataSourceExec` node(s) after execution.
+/// physical plan's `DataSourceExec` node(s). Can be read at any point during
+/// execution (for the live progress bar) or after it completes (for the
+/// final report) -- the underlying metrics are updated in place as the scan
+/// runs.
 #[derive(Default)]
 struct ScanMetrics {
+    /// Rows produced by the scan so far (post row-group/page pruning).
     rows_scanned: u64,
+    /// Files that have started being read so far (i.e. not skipped by
+    /// file-level pruning), whether or not they've finished.
+    files_matched: u64,
+    /// Files skipped entirely via file-level statistics, without opening them.
     files_pruned: u64,
 }
 
@@ -259,6 +342,7 @@ impl ExecutionPlanVisitor for ScanMetrics {
             pruning_metrics, ..
         }) = node_metrics.sum_by_name("files_ranges_pruned_statistics")
         {
+            self.files_matched += pruning_metrics.matched() as u64;
             self.files_pruned += pruning_metrics.pruned() as u64;
         }
 
