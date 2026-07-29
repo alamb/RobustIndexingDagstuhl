@@ -100,7 +100,8 @@ pub fn run(args: HistogramArgs) -> Result<()> {
         }
     }
 
-    print_histogram(total_records, parse_errors, stats, args.min_occurrences, args.top);
+    print_field_table(total_records, parse_errors, &stats, args.min_occurrences, args.top);
+    print_distribution(&stats, total_records);
     Ok(())
 }
 
@@ -142,10 +143,10 @@ fn type_name(value: &Value) -> &'static str {
     }
 }
 
-fn print_histogram(
+fn print_field_table(
     total_records: u64,
     parse_errors: u64,
-    stats: HashMap<String, PathStats>,
+    stats: &HashMap<String, PathStats>,
     min_occurrences: u64,
     top: Option<usize>,
 ) {
@@ -157,7 +158,7 @@ fn print_histogram(
     println!();
 
     let mut rows: Vec<_> = stats
-        .into_iter()
+        .iter()
         .filter(|(_, s)| s.occurrences >= min_occurrences)
         .collect();
     rows.sort_by(|(path_a, a), (path_b, b)| {
@@ -191,5 +192,41 @@ fn print_histogram(
             print!("  {:>15}", s.type_counts.get(ty).copied().unwrap_or(0));
         }
         println!();
+    }
+}
+
+const DISTRIBUTION_BUCKETS: usize = 10;
+const DISTRIBUTION_BAR_WIDTH: usize = 40;
+
+/// Print a bar chart of how many fields fall into each 10-point bucket of
+/// "present in X% of records" (0-10%, 10-20%, ..., 90-100%). This is a
+/// distribution over *fields*, independent of any --min-occurrences/--top
+/// filtering applied to the per-field table.
+fn print_distribution(stats: &HashMap<String, PathStats>, total_records: u64) {
+    if total_records == 0 || stats.is_empty() {
+        return;
+    }
+
+    let mut bucket_counts = [0u64; DISTRIBUTION_BUCKETS];
+    for s in stats.values() {
+        let pct = s.occurrences as f64 / total_records as f64 * 100.0;
+        let bucket = ((pct / 100.0) * DISTRIBUTION_BUCKETS as f64) as usize;
+        bucket_counts[bucket.min(DISTRIBUTION_BUCKETS - 1)] += 1;
+    }
+    let max_bucket_count = bucket_counts.iter().copied().max().unwrap_or(0);
+
+    println!();
+    println!("Field-frequency distribution ({} fields):", stats.len());
+    println!();
+    for (i, count) in bucket_counts.iter().enumerate() {
+        let (lo, hi) = (i * 10, i * 10 + 10);
+        let label = format!("{lo:>3}-{hi:>3}%");
+        let filled = if max_bucket_count == 0 {
+            0
+        } else {
+            (*count as f64 / max_bucket_count as f64 * DISTRIBUTION_BAR_WIDTH as f64).round() as usize
+        };
+        let bar = "#".repeat(filled);
+        println!("{label}  {bar:<DISTRIBUTION_BAR_WIDTH$}  {count}");
     }
 }

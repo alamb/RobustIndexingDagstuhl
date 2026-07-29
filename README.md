@@ -129,6 +129,26 @@ an indexed one — e.g. `tags` (an array of strings and objects) shows up as a
 single row with both `ArrayOccurrences` and `StringOccurrences`, plus a
 separate `tags.<key>` row for any object elements.
 
+The output also ends with a distribution over *fields*: how many fields fall
+into each 10-point bucket of "present in X% of records" (independent of any
+`--min-occurrences`/`--top` filtering applied to the table above) — a quick
+way to see how much of the schema is near-universal versus long-tail:
+
+```
+Field-frequency distribution (8 fields):
+
+  0- 10%                                            0
+ 10- 20%  ####################                      1
+ 20- 30%                                            0
+ 30- 40%  ####################                      1
+ 40- 50%                                            0
+ 50- 60%  ####################                      1
+ 60- 70%  ########################################  2
+ 70- 80%                                            0
+ 80- 90%  ####################                      1
+ 90-100%  ########################################  2
+```
+
 ### Other flags
 
 - `--gzip <true|false>` — force gzip decoding instead of auto-detecting from the file extension
