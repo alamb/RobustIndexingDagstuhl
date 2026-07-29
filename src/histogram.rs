@@ -195,38 +195,57 @@ fn print_field_table(
     }
 }
 
-const DISTRIBUTION_BUCKETS: usize = 10;
+// Bucket edges (percent of records a field is present in) and their labels.
+// Log-ish spacing: most schemas are a handful of near-universal fields plus a
+// long tail of increasingly rare ones, so linear 10-point buckets leave that
+// tail invisible in one "0-10%" bucket. These edges spread it out instead.
+const DISTRIBUTION_EDGES: &[(f64, &str)] = &[
+    (0.0, "0"),
+    (0.001, "0.001"),
+    (0.01, "0.01"),
+    (0.1, "0.1"),
+    (10.0, "10"),
+    (50.0, "50"),
+    (100.0, "100"),
+];
 const DISTRIBUTION_BAR_WIDTH: usize = 40;
 
-/// Print a bar chart of how many fields fall into each 10-point bucket of
-/// "present in X% of records" (0-10%, 10-20%, ..., 90-100%). This is a
-/// distribution over *fields*, independent of any --min-occurrences/--top
-/// filtering applied to the per-field table.
+/// Print a bar chart of how many fields fall into each bucket of "present in
+/// X% of records", using the (non-linear) edges in `DISTRIBUTION_EDGES`.
+/// This is a distribution over *fields*, independent of any
+/// --min-occurrences/--top filtering applied to the per-field table.
 fn print_distribution(stats: &HashMap<String, PathStats>, total_records: u64) {
     if total_records == 0 || stats.is_empty() {
         return;
     }
 
-    let mut bucket_counts = [0u64; DISTRIBUTION_BUCKETS];
+    let num_buckets = DISTRIBUTION_EDGES.len() - 1;
+    let mut bucket_counts = vec![0u64; num_buckets];
     for s in stats.values() {
         let pct = s.occurrences as f64 / total_records as f64 * 100.0;
-        let bucket = ((pct / 100.0) * DISTRIBUTION_BUCKETS as f64) as usize;
-        bucket_counts[bucket.min(DISTRIBUTION_BUCKETS - 1)] += 1;
+        let bucket = (0..num_buckets)
+            .find(|&i| pct < DISTRIBUTION_EDGES[i + 1].0)
+            .unwrap_or(num_buckets - 1);
+        bucket_counts[bucket] += 1;
     }
     let max_bucket_count = bucket_counts.iter().copied().max().unwrap_or(0);
+
+    let label_width = (0..num_buckets)
+        .map(|i| format!("{}-{}%", DISTRIBUTION_EDGES[i].1, DISTRIBUTION_EDGES[i + 1].1).len())
+        .max()
+        .unwrap_or(0);
 
     println!();
     println!("Field-frequency distribution ({} fields):", stats.len());
     println!();
     for (i, count) in bucket_counts.iter().enumerate() {
-        let (lo, hi) = (i * 10, i * 10 + 10);
-        let label = format!("{lo:>3}-{hi:>3}%");
+        let label = format!("{}-{}%", DISTRIBUTION_EDGES[i].1, DISTRIBUTION_EDGES[i + 1].1);
         let filled = if max_bucket_count == 0 {
             0
         } else {
             (*count as f64 / max_bucket_count as f64 * DISTRIBUTION_BAR_WIDTH as f64).round() as usize
         };
         let bar = "#".repeat(filled);
-        println!("{label}  {bar:<DISTRIBUTION_BAR_WIDTH$}  {count}");
+        println!("{label:>label_width$}  {bar:<DISTRIBUTION_BAR_WIDTH$}  {count}");
     }
 }

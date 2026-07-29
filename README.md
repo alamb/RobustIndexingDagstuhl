@@ -130,23 +130,22 @@ single row with both `ArrayOccurrences` and `StringOccurrences`, plus a
 separate `tags.<key>` row for any object elements.
 
 The output also ends with a distribution over *fields*: how many fields fall
-into each 10-point bucket of "present in X% of records" (independent of any
-`--min-occurrences`/`--top` filtering applied to the table above) — a quick
-way to see how much of the schema is near-universal versus long-tail:
+into each bucket of "present in X% of records" (independent of any
+`--min-occurrences`/`--top` filtering applied to the table above). The
+buckets are log-ish rather than linear (0-0.001%, 0.001-0.01%, 0.01-0.1%,
+0.1-10%, 10-50%, 50-100%), since real schemas tend to be a handful of
+near-universal fields plus a long tail of increasingly rare ones that a
+linear scale would flatten into a single bucket:
 
 ```
 Field-frequency distribution (8 fields):
 
-  0- 10%                                            0
- 10- 20%  ####################                      1
- 20- 30%                                            0
- 30- 40%  ####################                      1
- 40- 50%                                            0
- 50- 60%  ####################                      1
- 60- 70%  ########################################  2
- 70- 80%                                            0
- 80- 90%  ####################                      1
- 90-100%  ########################################  2
+   0-0.001%                                            0
+0.001-0.01%                                            0
+  0.01-0.1%                                            0
+    0.1-10%  #############                             2
+     10-50%                                            0
+    50-100%  ########################################  6
 ```
 
 ### Other flags
