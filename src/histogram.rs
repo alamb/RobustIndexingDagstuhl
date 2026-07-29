@@ -1,0 +1,195 @@
+//! Field presence/type histogram for a line-by-line JSON dataset.
+//!
+//! Reads a JSON-lines file (optionally gzipped), walks every record's JSON
+//! tree, and tallies, for each dotted field path, how many records contain
+//! it and with which JSON type(s). Fields inside arrays are folded into the
+//! same path as the array itself (no index component), so e.g. an array of
+//! objects under `tags` contributes both an "array" type occurrence at
+//! `tags` and, from its elements, entries at `tags.<key>`. This mirrors the
+//! "evolving structure" scenario the rest of this demo cares about: a field
+//! that is sometimes an object and sometimes a string shows up as one row
+//! with both an ObjectOccurrences and a StringOccurrences count.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use clap::Args;
+use flate2::read::GzDecoder;
+use serde_json::Value;
+
+const TYPE_COLUMNS: &[&str] = &["object", "array", "string", "number", "bool", "null"];
+
+#[derive(Args)]
+pub struct HistogramArgs {
+    /// Path to the input JSON-lines file. Gzip is auto-detected from a
+    /// ".gz" extension unless overridden with --gzip.
+    #[arg(long)]
+    input: PathBuf,
+
+    /// Force gzip decoding on/off instead of auto-detecting from the file extension
+    #[arg(long)]
+    gzip: Option<bool>,
+
+    /// Stop after this many records
+    #[arg(long)]
+    limit: Option<u64>,
+
+    /// Only print fields present in at least this many records
+    #[arg(long, default_value_t = 1)]
+    min_occurrences: u64,
+
+    /// Only print the top N fields by occurrence count
+    #[arg(long)]
+    top: Option<usize>,
+}
+
+#[derive(Default)]
+struct PathStats {
+    occurrences: u64,
+    type_counts: BTreeMap<&'static str, u64>,
+}
+
+pub fn run(args: HistogramArgs) -> Result<()> {
+    let gzip = args
+        .gzip
+        .unwrap_or_else(|| args.input.extension().is_some_and(|ext| ext == "gz"));
+
+    let file = File::open(&args.input)
+        .with_context(|| format!("opening input file {}", args.input.display()))?;
+    let reader: Box<dyn Read> = if gzip {
+        Box::new(GzDecoder::new(file))
+    } else {
+        Box::new(file)
+    };
+    let reader = BufReader::new(reader);
+
+    let mut stats: HashMap<String, PathStats> = HashMap::new();
+    let mut total_records: u64 = 0;
+    let mut parse_errors: u64 = 0;
+    let mut record_paths: HashMap<String, HashSet<&'static str>> = HashMap::new();
+
+    for line in reader.lines() {
+        let line = line.context("reading a line of input")?;
+        if line.is_empty() {
+            continue;
+        }
+
+        record_paths.clear();
+        match serde_json::from_str::<Value>(&line) {
+            Ok(value) => walk(&value, "", &mut record_paths),
+            Err(_) => {
+                parse_errors += 1;
+                continue;
+            }
+        }
+
+        for (path, types) in &record_paths {
+            let entry = stats.entry(path.clone()).or_default();
+            entry.occurrences += 1;
+            for ty in types {
+                *entry.type_counts.entry(ty).or_insert(0) += 1;
+            }
+        }
+
+        total_records += 1;
+        if args.limit.is_some_and(|limit| total_records >= limit) {
+            break;
+        }
+    }
+
+    print_histogram(total_records, parse_errors, stats, args.min_occurrences, args.top);
+    Ok(())
+}
+
+/// Record, into `out`, the JSON type of every field reachable from `value`
+/// via a dotted path rooted at `path` (empty for the record root). Array
+/// elements are visited under the array's own path rather than an indexed
+/// child path.
+fn walk(value: &Value, path: &str, out: &mut HashMap<String, HashSet<&'static str>>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child_value) in map {
+                let child_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                out.entry(child_path.clone()).or_default().insert(type_name(child_value));
+                walk(child_value, &child_path, out);
+            }
+        }
+        Value::Array(elements) => {
+            for element in elements {
+                out.entry(path.to_string()).or_default().insert(type_name(element));
+                walk(element, path, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn print_histogram(
+    total_records: u64,
+    parse_errors: u64,
+    stats: HashMap<String, PathStats>,
+    min_occurrences: u64,
+    top: Option<usize>,
+) {
+    println!("Records processed: {total_records}");
+    if parse_errors > 0 {
+        println!("Lines skipped (JSON parse error): {parse_errors}");
+    }
+    println!("Distinct fields: {}", stats.len());
+    println!();
+
+    let mut rows: Vec<_> = stats
+        .into_iter()
+        .filter(|(_, s)| s.occurrences >= min_occurrences)
+        .collect();
+    rows.sort_by(|(path_a, a), (path_b, b)| {
+        b.occurrences.cmp(&a.occurrences).then_with(|| path_a.cmp(path_b))
+    });
+    if let Some(top) = top {
+        rows.truncate(top);
+    }
+
+    let active_columns: Vec<&str> = TYPE_COLUMNS
+        .iter()
+        .filter(|ty| rows.iter().any(|(_, s)| s.type_counts.contains_key(**ty)))
+        .copied()
+        .collect();
+
+    let field_width = rows.iter().map(|(path, _)| path.len()).max().unwrap_or(5).max(5);
+
+    print!("{:<field_width$}  {:>11}", "Field", "Occurrences");
+    for ty in &active_columns {
+        let mut label = ty.to_string();
+        if let Some(first) = label.get_mut(0..1) {
+            first.make_ascii_uppercase();
+        }
+        print!("  {:>15}", format!("{label}Occurrences"));
+    }
+    println!();
+
+    for (path, s) in &rows {
+        print!("{path:<field_width$}  {:>11}", s.occurrences);
+        for ty in &active_columns {
+            print!("  {:>15}", s.type_counts.get(ty).copied().unwrap_or(0));
+        }
+        println!();
+    }
+}

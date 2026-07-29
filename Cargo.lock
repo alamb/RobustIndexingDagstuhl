@@ -13,6 +13,7 @@ dependencies = [
  "parquet",
  "parquet-variant",
  "parquet-variant-compute",
+ "serde_json",
 ]
 
 [[package]]
