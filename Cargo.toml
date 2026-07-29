@@ -25,9 +25,3 @@ members = ["query"]
 
 [profile.release]
 debug = true
-
-# Standalone crate: this repo's default `main` branch (edited concurrently in
-# another worktree/branch) grew a `[workspace]` table that would otherwise
-# swallow this checkout, since Cargo's manifest search walks up through
-# `.claude/worktrees/...` into the parent repo directory.
-[workspace]
