@@ -102,6 +102,7 @@ pub fn run(args: HistogramArgs) -> Result<()> {
 
     print_field_table(total_records, parse_errors, &stats, args.min_occurrences, args.top);
     print_distribution(&stats, total_records);
+    print_type_diversity(&stats);
     Ok(())
 }
 
@@ -247,5 +248,43 @@ fn print_distribution(stats: &HashMap<String, PathStats>, total_records: u64) {
         };
         let bar = "#".repeat(filled);
         println!("{label:>label_width$}  {bar:<DISTRIBUTION_BAR_WIDTH$}  {count}");
+    }
+}
+
+const MAX_TYPE_DIVERSITY_BUCKET: usize = 4;
+
+/// Print a bar chart of how many fields are monomorphic vs. polymorphic:
+/// how many appear as exactly 1 JSON type across the dataset, how many as
+/// 2, 3, or 4-or-more (there are only 6 possible JSON types, so "4+" covers
+/// the rest). Highly polymorphic fields are exactly the "evolving structure"
+/// columns that are poor shredding candidates.
+fn print_type_diversity(stats: &HashMap<String, PathStats>) {
+    if stats.is_empty() {
+        return;
+    }
+
+    let mut bucket_counts = [0u64; MAX_TYPE_DIVERSITY_BUCKET];
+    for s in stats.values() {
+        let num_types = s.type_counts.len().max(1);
+        bucket_counts[num_types.min(MAX_TYPE_DIVERSITY_BUCKET) - 1] += 1;
+    }
+    let max_bucket_count = bucket_counts.iter().copied().max().unwrap_or(0);
+
+    println!();
+    println!("Field type-diversity distribution ({} fields):", stats.len());
+    println!();
+    for (i, count) in bucket_counts.iter().enumerate() {
+        let label = if i + 1 == MAX_TYPE_DIVERSITY_BUCKET {
+            format!("{}+ types", i + 1)
+        } else {
+            format!("{} type{}", i + 1, if i == 0 { "" } else { "s" })
+        };
+        let filled = if max_bucket_count == 0 {
+            0
+        } else {
+            (*count as f64 / max_bucket_count as f64 * DISTRIBUTION_BAR_WIDTH as f64).round() as usize
+        };
+        let bar = "#".repeat(filled);
+        println!("{label:>9}  {bar:<DISTRIBUTION_BAR_WIDTH$}  {count}");
     }
 }

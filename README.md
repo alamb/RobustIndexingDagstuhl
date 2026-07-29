@@ -148,6 +148,20 @@ Field-frequency distribution (8 fields):
     50-100%  ########################################  6
 ```
 
+Finally, a distribution over how many distinct JSON types each field takes
+on — the monomorphic-vs-polymorphic split that decides whether a field is a
+good shredding candidate (a field that's sometimes an object and sometimes a
+string is exactly the "evolving structure" case this demo is about):
+
+```
+Field type-diversity distribution (6 fields):
+
+   1 type  ########################################  3
+  2 types  #############                             1
+  3 types  #############                             1
+ 4+ types  #############                             1
+```
+
 ### Other flags
 
 - `--gzip <true|false>` — force gzip decoding instead of auto-detecting from the file extension
