@@ -2,8 +2,9 @@
 //!
 //! The whole JSON record is stored, untouched, as a Variant. A configurable
 //! subset of fields ("shred fields") is additionally extracted -- with
-//! `parquet_variant_compute::variant_get` -- into a separate, plain
-//! (non-Variant) `shredded` struct column, so that commonly-queried,
+//! `parquet_variant_compute::variant_get` -- into separate, plain
+//! (non-Variant) top-level columns (dotted paths like `commit.rev` are
+//! grouped into a nested `commit` struct column), so that commonly-queried,
 //! always-present fields get normal columnar encoding, statistics and
 //! predicate pushdown, while the rest of the (structurally variable) record
 //! stays available as semi-structured data in the untouched Variant column.
@@ -57,11 +58,13 @@ pub struct IngestArgs {
     #[arg(long, required_unless_present = "list_shred_fields")]
     output: Option<PathBuf>,
 
-    /// Comma separated list of dotted field paths to extract into a
-    /// separate, plain `shredded` struct column (the `record` column is
-    /// always a full, untouched Variant regardless of this setting), or
-    /// "none" to skip the extra column entirely. See --list-shred-fields
-    /// for the set of fields this demo knows how to extract.
+    /// Comma separated list of dotted field paths to extract into
+    /// separate, plain top-level columns (dotted paths like `commit.rev`
+    /// are grouped into a nested `commit` struct column; the `record`
+    /// column is always a full, untouched Variant regardless of this
+    /// setting), or "none" to skip the extra columns entirely. See
+    /// --list-shred-fields for the set of fields this demo knows how to
+    /// extract.
     #[arg(long, default_value = DEFAULT_SHRED_FIELDS)]
     shred_fields: String,
 
@@ -194,7 +197,7 @@ pub fn run(args: IngestArgs) -> Result<()> {
     Ok(())
 }
 
-/// Convert one batch of raw JSON-line strings into a `(row_id, shredded?,
+/// Convert one batch of raw JSON-line strings into a `(row_id, ...shredded,
 /// record)` RecordBatch and write it out, lazily creating the ArrowWriter
 /// (whose schema depends on which fields are shredded) from the first batch.
 /// Returns the number of rows written.
@@ -220,11 +223,9 @@ fn flush_batch(
     let mut fields = vec![Field::new("row_id", DataType::UInt64, false)];
     let mut arrays: Vec<ArrayRef> = vec![row_id_array];
 
-    if let Some((shredded_field, shredded_array)) =
-        build_shredded_column(&record_array, shred_fields)?
-    {
-        fields.push(shredded_field);
-        arrays.push(shredded_array);
+    for (field, array) in build_shredded_columns(&record_array, shred_fields)? {
+        fields.push(field);
+        arrays.push(array);
     }
 
     fields.push(record_field);
@@ -244,25 +245,21 @@ fn flush_batch(
 }
 
 /// Extract `fields` out of `record` (the whole-record Variant) with
-/// `variant_get`, into a single plain (non-Variant) struct column named
-/// `shredded`. Fields with a dotted path (e.g. `commit.rev`) are grouped
-/// into a nested sub-struct named after their first path segment.
-fn build_shredded_column(
+/// `variant_get`, into separate plain (non-Variant) top-level columns.
+/// Fields with a dotted path (e.g. `commit.rev`) are grouped into a nested
+/// struct column named after their first path segment (e.g. `commit`).
+fn build_shredded_columns(
     record: &ArrayRef,
     fields: &[ShredField],
-) -> Result<Option<(Field, ArrayRef)>> {
-    if fields.is_empty() {
-        return Ok(None);
-    }
-
-    let mut top_level: Vec<(FieldRef, ArrayRef)> = Vec::new();
+) -> Result<Vec<(Field, ArrayRef)>> {
+    let mut top_level: Vec<(Field, ArrayRef)> = Vec::new();
     let mut groups: BTreeMap<&str, Vec<(FieldRef, ArrayRef)>> = BTreeMap::new();
 
     for field in fields {
         let array = get_shred_path(record, field.path, &field.data_type)?;
         match field.path.split_once('.') {
             None => top_level.push((
-                Arc::new(Field::new(field.path, field.data_type.clone(), field.nullable)),
+                Field::new(field.path, field.data_type.clone(), field.nullable),
                 array,
             )),
             Some((prefix, suffix)) => groups.entry(prefix).or_default().push((
@@ -277,17 +274,12 @@ fn build_shredded_column(
         let group_array = StructArray::try_new(Fields::from(sub_fields), sub_arrays, None)
             .with_context(|| format!("assembling shredded group '{prefix}'"))?;
         top_level.push((
-            Arc::new(Field::new(prefix, group_array.data_type().clone(), false)),
+            Field::new(prefix, group_array.data_type().clone(), false),
             Arc::new(group_array),
         ));
     }
 
-    let (fields, arrays): (Vec<_>, Vec<_>) = top_level.into_iter().unzip();
-    let fields = Fields::from(fields);
-    let shredded_array = StructArray::try_new(fields.clone(), arrays, None)
-        .context("assembling shredded column")?;
-    let shredded_field = Field::new("shredded", DataType::Struct(fields), false);
-    Ok(Some((shredded_field, Arc::new(shredded_array))))
+    Ok(top_level)
 }
 
 /// Extract the value at `path` out of the whole-record `record` Variant
