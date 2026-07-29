@@ -29,7 +29,7 @@ Example:
 
 ```bash
 cargo run --release -- ingest \
-  --input ~/data/bluesky/file_0001.json.gz \
+  --input file_0001.json.gz \
   --output /tmp/bsky.parquet
 ```
 
