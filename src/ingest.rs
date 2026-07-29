@@ -50,11 +50,15 @@ const DEFAULT_SHRED_FIELDS: &str =
 
 #[derive(Args)]
 pub struct IngestArgs {
-    /// Path to the input gzipped JSON-lines file (e.g. file_0001.json.gz)
+    /// Path to an input gzipped JSON-lines file (e.g. file_0001.json.gz), or
+    /// a directory of them (every *.gz file in the directory is ingested;
+    /// --output must then be a directory too)
     #[arg(long, required_unless_present = "list_shred_fields")]
     input: Option<PathBuf>,
 
-    /// Path to the output Parquet file
+    /// Path to the output Parquet file. If --input resolves to more than one
+    /// file, this is instead a directory that gets one same-named .parquet
+    /// file per input file (created if it doesn't already exist)
     #[arg(long, required_unless_present = "list_shred_fields")]
     output: Option<PathBuf>,
 
@@ -117,13 +121,114 @@ pub fn run(args: IngestArgs) -> Result<()> {
         return Ok(());
     }
 
-    let input = args.input.expect("required unless --list-shred-fields");
-    let output = args.output.expect("required unless --list-shred-fields");
-
+    let input = args.input.clone().expect("required unless --list-shred-fields");
+    let output = args.output.clone().expect("required unless --list-shred-fields");
     let shred_fields = resolve_shred_fields(&args.shred_fields)?;
 
+    let input_files = discover_input_files(&input)?;
+
+    if input_files.len() == 1 {
+        ingest_one_file(&input_files[0], &output, &shred_fields, &args)?;
+        return Ok(());
+    }
+
+    if output.is_file() {
+        bail!(
+            "--output {} is an existing file, but --input {} resolved to {} files -- \
+             --output must be a directory",
+            output.display(),
+            input.display(),
+            input_files.len()
+        );
+    }
+    std::fs::create_dir_all(&output)
+        .with_context(|| format!("creating output directory {}", output.display()))?;
+
+    let mut total_rows: u64 = 0;
+    let mut failed: Vec<PathBuf> = Vec::new();
+    for (i, input_file) in input_files.iter().enumerate() {
+        let output_file = output.join(parquet_output_name(input_file));
+        println!(
+            "[{}/{}] {} -> {}",
+            i + 1,
+            input_files.len(),
+            input_file.display(),
+            output_file.display()
+        );
+        // Don't let one bad file (corrupt data, an unsupported edge case, ...)
+        // abort the whole batch -- report it and keep going.
+        match ingest_one_file(input_file, &output_file, &shred_fields, &args) {
+            Ok(rows) => total_rows += rows,
+            Err(e) => {
+                eprintln!("Error ingesting {}: {e:#}", input_file.display());
+                // don't leave a truncated/invalid .parquet file behind for a
+                // failed input -- the ArrowWriter may already have created
+                // one and written a header before hitting the error.
+                let _ = std::fs::remove_file(&output_file);
+                failed.push(input_file.clone());
+            }
+        }
+        println!();
+    }
+
+    println!(
+        "Wrote {total_rows} rows across {} of {} files to {}",
+        input_files.len() - failed.len(),
+        input_files.len(),
+        output.display()
+    );
+    if !failed.is_empty() {
+        println!("\n{} file(s) failed to ingest:", failed.len());
+        for path in &failed {
+            println!("  {}", path.display());
+        }
+        bail!("{} of {} input files failed to ingest", failed.len(), input_files.len());
+    }
+    Ok(())
+}
+
+/// Resolve `--input` into the list of files to ingest: itself if it's a
+/// file, or every `*.gz` file it contains (sorted) if it's a directory.
+fn discover_input_files(input: &Path) -> Result<Vec<PathBuf>> {
+    if input.is_dir() {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(input)
+            .with_context(|| format!("reading input directory {}", input.display()))?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file())
+            .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gz")))
+            .collect();
+        files.sort();
+        if files.is_empty() {
+            bail!("no .gz files found in input directory {}", input.display());
+        }
+        Ok(files)
+    } else if input.is_file() {
+        Ok(vec![input.to_path_buf()])
+    } else {
+        bail!("--input {} is neither a file nor a directory", input.display());
+    }
+}
+
+/// Derive an output Parquet filename from an input filename, stripping a
+/// trailing `.gz` and/or `.json` (e.g. `file_0001.json.gz` -> `file_0001.parquet`).
+fn parquet_output_name(input: &Path) -> PathBuf {
+    let file_name = input.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let stem = file_name.strip_suffix(".gz").unwrap_or(&file_name);
+    let stem = stem.strip_suffix(".json").unwrap_or(stem);
+    PathBuf::from(format!("{stem}.parquet"))
+}
+
+/// Ingest a single gzipped JSON-lines file into a single Parquet file.
+/// Returns the number of rows written.
+fn ingest_one_file(
+    input: &Path,
+    output: &Path,
+    shred_fields: &[ShredField],
+    args: &IngestArgs,
+) -> Result<u64> {
     let gz_file =
-        File::open(&input).with_context(|| format!("opening input file {}", input.display()))?;
+        File::open(input).with_context(|| format!("opening input file {}", input.display()))?;
     let compressed_len = gz_file
         .metadata()
         .with_context(|| format!("reading metadata for {}", input.display()))?
@@ -159,9 +264,9 @@ pub fn run(args: IngestArgs) -> Result<()> {
         if batch_lines.len() >= args.batch_size {
             let n = flush_batch(
                 &mut writer,
-                &output,
+                output,
                 &props,
-                &shred_fields,
+                shred_fields,
                 &mut batch_lines,
                 &mut next_row_id,
             )?;
@@ -175,9 +280,9 @@ pub fn run(args: IngestArgs) -> Result<()> {
     if !batch_lines.is_empty() {
         let n = flush_batch(
             &mut writer,
-            &output,
+            output,
             &props,
-            &shred_fields,
+            shred_fields,
             &mut batch_lines,
             &mut next_row_id,
         )?;
@@ -193,8 +298,8 @@ pub fn run(args: IngestArgs) -> Result<()> {
         None => bail!("input file {} contained no records", input.display()),
     }
 
-    print_summary(&output, total_rows, &shred_fields)?;
-    Ok(())
+    print_summary(output, total_rows, shred_fields)?;
+    Ok(total_rows)
 }
 
 /// Convert one batch of raw JSON-line strings into a `(row_id, ...shredded,

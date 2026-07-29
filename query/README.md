@@ -4,8 +4,12 @@ A build of [`datafusion-cli`](https://github.com/apache/datafusion/tree/main/dat
 (the official Apache DataFusion command line client) with
 [`datafusion-variant`](https://github.com/datafusion-contrib/datafusion-variant) wired in, adding
 SQL functions for the semi-structured **Variant** type (the same model used by Parquet/Iceberg
-Variant, Spark, and Databricks). This is what queries the shredded Variant columns produced by the
-sibling `RobustIndexingDagstuhl` ingest crate.
+Variant, Spark, and Databricks). This is what queries the Variant columns produced by the sibling
+`rid` ingest crate.
+
+This crate is a **library**, not a standalone binary — `rid` (the crate one level up, see the
+[root README](../README.md)) depends on it and exposes it as the `rid repl` subcommand. Everything
+below applies to `rid repl` the same way it would to a standalone `datafusion-cli`.
 
 ## Why a separate build?
 
@@ -13,107 +17,86 @@ sibling `RobustIndexingDagstuhl` ingest crate.
 the stock `datafusion-cli` binary. This crate vendors `datafusion-cli`'s source (pinned to the
 [`54.1.0`](https://github.com/apache/datafusion/tree/54.1.0/datafusion-cli) release tag, which is
 what `datafusion-variant` is currently built against) and registers `datafusion-variant`'s UDFs
-alongside the CLI's own functions in `main.rs`.
+alongside the CLI's own functions in `src/repl.rs` (the vendored `main.rs` logic, minus the
+`main()` wrapper itself — that lives in `rid`'s own `src/main.rs`, which parses `ReplArgs` as one
+of its subcommands and calls `query::run_repl`).
 
 ## Build & run
 
+From the repo root (not from `query/` — this crate has no binary of its own):
+
 ```sh
 cargo build --release
-./target/release/query
+./target/release/rid repl
 ```
 
-Or run in place with `cargo run --release --`. Pass `-c "<sql>"` for one-shot commands, `-f
-<file>` to execute a `.sql` file, or no arguments to enter the REPL. See `query --help` for the
+Or run in place with `cargo run --release -- repl`. Pass `-c "<sql>"` for one-shot commands, `-f
+<file>` to execute a `.sql` file, or no arguments to enter the REPL. See `rid repl --help` for the
 full flag list (memory/disk limits, output format, object store profiling, etc.) — these are
 unchanged from upstream `datafusion-cli`.
 
-## Querying `out1.parquet`'s shredded Variant column
+## Querying a Variant column from `rid ingest`
 
-This is the payoff use case: the sibling `RobustIndexingDagstuhl` ingest crate writes a Parquet
-file with columns `row_id` (`UInt64`) and `record` — a real Parquet-level Variant column, shredded
-by default into typed columns for `did`, `time_us`, `kind`, `commit.rev`, `commit.operation`,
-`commit.collection`, `commit.rkey`, and `commit.cid`, with the genuinely variable remainder
-(mainly `commit.record`, the post/like/follow payload) left as an unshredded Variant.
+This is the payoff use case: the sibling `rid` ingest crate writes a Parquet file with a `row_id`
+column, a `record` column holding the **complete, unshredded** record as a Variant, and — for
+whichever fields `--shred-fields` requested (`did`, `time_us`, `kind`, `commit.rev`,
+`commit.operation`, `commit.collection`, `commit.rkey`, `commit.cid` by default) — plain top-level
+columns duplicating that data (dotted paths grouped into a nested `commit` struct column) so they
+get ordinary Parquet statistics and predicate/row-group pruning.
 
 ```sh
-# from the repo root (RobustIndexingDagstuhl/), not from query/
-cargo run --release -- ingest --input file_0001.json.gz --output out1.parquet
+# from the repo root
+cargo run --release -- ingest --input bsky_json/file_0001.json.gz --output /tmp/bsky.parquet
 ```
 
-Point `query` at it and pull out individual shredded fields with `variant_get_field`/`variant_get`
-(dot-path aware), and render the still-evolving `commit.record` payload as JSON with
-`variant_to_json`:
+Point `rid repl` at it. The plain columns `ingest --shred-fields` produced (`did`,
+`commit.collection`, ...) are ordinary SQL — no Variant functions needed, and they're what's
+actually eligible for predicate/row-group pruning. `record` is always the **complete, unshredded**
+record, so `variant_to_json`/`variant_pretty`/the `:` shorthand work on it directly:
 
 ```sql
-> create external table bsky stored as parquet location '../out1.parquet';
+> create external table bsky stored as parquet location '/tmp/bsky.parquet';
 
-> select row_id,
-         variant_get_field(record, 'did', 'Utf8') as did,
-         variant_get(record, 'commit.collection', 'Utf8') as collection,
-         variant_to_json(variant_get(record, 'commit.record')) as post_json
+> select row_id, did, commit['collection'], variant_to_json(record) as record_json
   from bsky order by row_id limit 3;
 ```
-
-Calling `variant_to_json`/`variant_pretty` on the **whole** `record` column instead returns `NULL`
-for every row — shredded fields live in a separate `typed_value` column that whole-value
-serialization doesn't reconstruct (path-based access does, which is why the query above extracts
-`commit.record` with `variant_get` first). See "Known limitations" below.
 
 Any Variant-typed result column is rendered as its JSON string by default in every output format
-(Table/CSV/JSON/...) — that's a display-only transform this build applies just before printing, so
-you don't need `variant_to_json` just to make a Variant value readable. That makes the `:`
-shorthand (see "The `:` shorthand for `variant_get`" below) enough on its own for display:
+(Table/CSV/JSON/...) — a display-only transform this build applies just before printing (see
+"Variant columns render as JSON" below) — so `variant_to_json` above is only needed because we
+want the JSON text as an actual **value**; for display alone, `record` on its own is enough:
 
 ```sql
-> select row_id, record:did as did, record:commit.collection as collection, record:commit.record as post
-  from bsky order by row_id limit 3;
+> select row_id, record from bsky order by row_id limit 3;
 ```
 
-`variant_to_json` is still the right call when you want the JSON text as an actual **value** —
-e.g. to store it in a column, compare it, or (as below) nest it inside a `named_struct(...)` for
-`--format json` output — rather than merely to look at it.
+The `:` shorthand (below) is handy for reaching into `record` when there's no plain column for
+what you want — e.g. the still-evolving `commit.record` payload isn't shredded out by default:
+
+```sql
+> select row_id, record:commit.record as post from bsky order by row_id limit 3;
+```
 
 ### Pretty-printed, one JSON blob per row
 
-To reproduce a DuckDB-style "whole record as pretty JSON" view, reassemble the envelope with
-DataFusion's native `named_struct(...)` (mixing in the shredded fields verbatim and the unshredded
-remainder via `variant_to_json`), request `--format json`, and pretty-print with `jq` — the
-`commit.record` field comes back double-encoded (a JSON string nested inside the struct), so
-`jq`'s `fromjson` un-nests it one level:
+Since `record` is the complete record, reproducing a DuckDB-style "whole record as pretty JSON"
+view doesn't need any reassembly — request `--format json` and pretty-print with `jq`:
 
 ```sh
-./target/release/query -q --format json -c "
-  create external table bsky stored as parquet location '../out1.parquet';
-  select row_id, named_struct(
-      'did', variant_get_field(record, 'did', 'Utf8'),
-      'time_us', variant_get_field(record, 'time_us', 'Int64'),
-      'kind', variant_get_field(record, 'kind', 'Utf8'),
-      'commit', named_struct(
-        'rev', variant_get(record, 'commit.rev', 'Utf8'),
-        'operation', variant_get(record, 'commit.operation', 'Utf8'),
-        'collection', variant_get(record, 'commit.collection', 'Utf8'),
-        'rkey', variant_get(record, 'commit.rkey', 'Utf8'),
-        'cid', variant_get(record, 'commit.cid', 'Utf8'),
-        'record', variant_to_json(variant_get(record, 'commit.record'))
-      )
-    ) as record
-  from bsky order by row_id limit 3;
-" | jq '.[] | {row_id, record: (.record | .commit.record |= fromjson)}'
+./target/release/rid repl -q --format json -c "
+  create external table bsky stored as parquet location '/tmp/bsky.parquet';
+  select row_id, variant_to_json(record) as record from bsky order by row_id limit 3;
+" | jq '.[] | {row_id, record: (.record | fromjson)}'
 ```
 
 ```json
 {
   "row_id": 0,
   "record": {
-    "did": "did:plc:yj3sjq3blzpynh27cumnp5ks",
-    "time_us": 1732206349000167,
-    "kind": "commit",
     "commit": {
-      "rev": "3lbhtytnn2k2f",
-      "operation": "create",
-      "collection": "app.bsky.feed.post",
-      "rkey": "3lbhtyteurk2y",
       "cid": "bafyreidblutgvj75o4q4akzyyejedjj6l3it6hgqwee6jpwv2wqph5fsgm",
+      "collection": "app.bsky.feed.post",
+      "operation": "create",
       "record": {
         "$type": "app.bsky.feed.post",
         "createdAt": "2024-11-21T16:09:27.095Z",
@@ -123,15 +106,20 @@ remainder via `variant_to_json`), request `--format json`, and pretty-print with
           "root": { "cid": "bafyrei...", "uri": "at://did:plc:.../app.bsky.feed.post/3lbhqo2rtys2z" }
         },
         "text": "aaaaah.  LIght shines in a corner of WTF...."
-      }
-    }
+      },
+      "rev": "3lbhtytnn2k2f",
+      "rkey": "3lbhtyteurk2y"
+    },
+    "did": "did:plc:yj3sjq3blzpynh27cumnp5ks",
+    "kind": "commit",
+    "time_us": 1732206349000167
   }
 }
 ```
 
-`variant_object_construct` can't do this reassembly directly today — it only accepts scalar
-(literal) arguments, so it errors (`all arguments must be scalar`) as soon as its arguments come
-from table columns rather than constants; `named_struct` plus `variant_to_json` is the workaround.
+(If you're instead querying a column that's genuinely Parquet-shredded — i.e. has a `typed_value`
+sibling, which `ingest`'s default output no longer produces but other tools may — see "Known
+limitations" below for the whole-value-serialization gap that reintroduces.)
 
 ## The Variant type, briefly
 
@@ -357,8 +345,8 @@ metadata — including the `ARROW:extension:name`/`ARROW:extension:metadata` tag
 column as Variant — when it builds a table's schema. Every datafusion-variant UDF panics
 (`Invalid argument error: Extension type name missing`) on a Variant column read this way,
 regardless of whether the file was written by this CLI's own `COPY ... TO ... STORED AS PARQUET`
-or, as with `out1.parquet`, by an external tool. This build sets
-`datafusion.execution.parquet.skip_metadata = false` by default in `main.rs` (overridable via the
+or by an external tool (as with the Parquet files `ingest` writes). This build sets
+`datafusion.execution.parquet.skip_metadata = false` by default in `src/repl.rs` (overridable via the
 `DATAFUSION_EXECUTION_PARQUET_SKIP_METADATA` env var, same as upstream `datafusion-cli`'s other
 defaults), so both cases just work; stock `datafusion-cli` would need
 `SET datafusion.execution.parquet.skip_metadata = false;` run manually first.

@@ -1,6 +1,8 @@
 /target
-/query/target
 *.parquet
 file_0001.json.gz
 .idea
 .history
+bsky_json
+bsky_data
+.claude

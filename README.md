@@ -13,16 +13,22 @@ We use the Bluesky (`bsky`) sample from
 newline-delimited JSON captured from the AT Protocol Jetstream firehose.
 
 ```bash
-curl -o file_0001.json.gz  https://clickhouse-public-datasets.s3.amazonaws.com/bluesky/file_0001.json.gz
+mkdir -p bsky_json
+curl -o bsky_json/file_0001.json.gz  https://clickhouse-public-datasets.s3.amazonaws.com/bluesky/file_0001.json.gz
 ```
 
+Download all files:
+```shell
+mkdir -p bsky_json
+wget --continue --timestamping --progress=dot:giga --directory-prefix bsky_json --input-file <(seq --format "https://clickhouse-public-datasets.s3.amazonaws.com/bluesky/file_%04g.json.gz" 1 100)
+```
 ## Build
 
 ```bash
 cargo build --release
 ```
 
-The binary is `target/release/RobustIndexingDagstuhl`; the examples below use
+The binary is `target/release/rid`; the examples below use
 `cargo run --release --` instead, which builds it if needed.
 
 Example:
@@ -34,20 +40,64 @@ cargo run --release -- ingest \
 ```
 
 This outputs a Parquet file with the default set of shredded fields (see below).
+The `record` column always holds the complete, untouched record as a Variant;
+`--shred-fields` additionally extracts each requested field into its own
+plain top-level column (dotted paths like `commit.rev` are grouped into a
+nested `commit` struct column) so they get ordinary Parquet statistics and
+predicate/row-group pruning, at the cost of storing that data twice:
 ```
 Wrote 1000000 rows to /tmp/bsky.parquet
-File size: 115.34 MB
+File size: 182.77 MB
 Shredded fields: did, time_us, kind, commit.rev, commit.operation, commit.collection, commit.rkey, commit.cid
 
 Per-column compressed size:
-  record.typed_value.commit.value                              57.97 MB
-  record.typed_value.commit.typed_value.cid.typed_value        30.64 MB
-  record.typed_value.did.typed_value                           11.77 MB
-  record.typed_value.commit.typed_value.rkey.typed_value       5.41 MB
-  record.typed_value.commit.typed_value.rev.typed_value        5.00 MB
-  record.typed_value.time_us.typed_value                       2.20 MB
-  ...
+  record.value                                                 125.69 MB
+  commit.cid                                                   30.63 MB
+  did                                                          11.79 MB
+  commit.rkey                                                  5.40 MB
+  commit.rev                                                   4.99 MB
+  time_us                                                      2.20 MB
+  row_id                                                       1.22 MB
+  record.metadata                                              423.47 KB
+  commit.collection                                            257.23 KB
+  commit.operation                                             75.49 KB
+  kind                                                         14.82 KB
 ```
+
+## Convert all files to Parquet
+
+`--input` also accepts a directory: every `*.gz` file in it is ingested, and since there's more
+than one input file, `--output` becomes a directory too (created if it doesn't already exist),
+gaining one same-named `.parquet` file per input file:
+
+```bash
+mkdir -p bsky_parquet
+cargo run --release -- ingest --input bsky_json --output bsky_parquet
+```
+
+```
+[1/100] bsky_json/file_0001.json.gz -> bsky_parquet/file_0001.parquet
+
+Wrote 1000000 rows to bsky_parquet/file_0001.parquet
+File size: 182.77 MB
+Shredded fields: did, time_us, kind, commit.rev, commit.operation, commit.collection, commit.rkey, commit.cid
+...
+
+[100/100] bsky_json/file_0100.json.gz -> bsky_parquet/file_0100.parquet
+...
+
+Wrote 91,000,000 rows across 91 of 100 files to bsky_parquet
+```
+
+A file that fails to ingest (corrupt data, an unsupported edge case, ...) is reported but doesn't
+abort the rest of the batch; the command exits non-zero at the end and lists which file(s) failed.
+On the full 100-file download, 9 currently fail with `JSON format error: EOF while parsing a
+string at line 1 column 65535` — a pre-existing `json_to_variant` limitation unrelated to this
+directory-mode feature (it reproduces on those files individually too), not yet root-caused.
+
+All the other flags (`--shred-fields`, `--limit`, `--batch-size`, `--compression`, ...) apply the
+same way to every input file. If `--input` is a single file, `--output` stays a single file path,
+same as the example above.
 
 ### See which fields can be shredded
 
@@ -166,6 +216,68 @@ Field type-diversity distribution (6 fields):
 - `--top <N>` — only print the top N fields by occurrence count
 
 Run `cargo run -- histogram --help` for the full list.
+
+## Query CLI
+
+`query` runs a SQL query against every Parquet file in a directory (registered
+as a single table) and reports how many files/rows were scanned vs. pruned,
+alongside the row count and latency:
+
+```bash
+cargo run --release -- query --input /tmp/bsky_dir
+```
+
+```
+No --query given; running example query 'text-search':
+
+Query: SELECT * FROM bsky WHERE variant_get(record, 'commit.collection', 'Utf8') = 'app.bsky.feed.post' AND variant_get(record, 'commit.record.text', 'Utf8') LIKE '%hello%' AND variant_get(record, 'time_us', 'Int64') > 1690000000000000
+
+Input files: 1
+Input files after pruning: 1
+Rows pruned: 0
+Input rows: 1,000,000
+Rows scanned: 1,000,000
+Rows filtered: 999,908
+
+Rows returned: 92
+Query latency: 828.53ms
+```
+
+As expected, no files/rows are pruned yet — there are no indexes to prune
+with. Pass your own SQL with `--query`, or see the other built-in examples
+with `--list-examples`. The `record` column is a full Variant
+(shredded or not), read with `variant_get(record, '<dotted.path>', '<arrow
+type>')`; fields passed to `ingest --shred-fields` are also queryable
+directly as plain columns (e.g. `commit.collection = '...'`), which -- unlike
+`variant_get` -- is eligible for real pruning once indexes/statistics exist.
+
+Run `cargo run -- query --help` for the full list of flags.
+
+## REPL
+
+`rid repl` is a fuller, interactive SQL client for the same Variant data: a
+vendored build of [`datafusion-cli`](https://github.com/apache/datafusion/tree/main/datafusion-cli)
+with [`datafusion-variant`](https://github.com/datafusion-contrib/datafusion-variant)'s functions
+registered alongside it (see `query/README.md` for the complete reference — all the Variant
+functions, the Databricks-style `record:path` shorthand, and how Variant columns are auto-rendered
+as JSON for display).
+
+```bash
+cargo run --release -- repl
+```
+
+Or one-shot with `-c`:
+
+```bash
+cargo run --release -- repl -c "
+  create external table bsky stored as parquet location '/tmp/bsky.parquet';
+  select row_id, record:did as did, record:commit.collection as collection
+  from bsky order by row_id limit 3;
+"
+```
+
+`--help` lists the full flag set (memory/disk limits, output format, object store profiling, ...),
+unchanged from upstream `datafusion-cli`.
 
 ## The Variant type, briefly
 

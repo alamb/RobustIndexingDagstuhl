@@ -1,29 +1,19 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+//! The DataFusion CLI + datafusion-variant REPL, exposed as a library entry
+//! point so a host binary (e.g. `rid repl`) can parse [`ReplArgs`] as one of
+//! its own subcommands and call [`run`].
 
 use std::collections::HashMap;
 use std::env;
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::process::ExitCode;
 use std::sync::{Arc, LazyLock};
 
+use clap::Args;
+use datafusion::common::config_err;
+use datafusion::config::ConfigOptions;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::SessionConfig;
+use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::{
     FairSpillPool, GreedyMemoryPool, MemoryPool, TrackConsumersPool,
 };
@@ -31,39 +21,30 @@ use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::registry::FunctionRegistry;
 use datafusion::logical_expr::{ExplainFormat, ScalarUDF};
 use datafusion::prelude::SessionContext;
-use query::catalog::DynamicObjectStoreCatalog;
-use query::functions::{
-    ListFilesCacheFunc, MetadataCacheFunc, ParquetMetadataFunc, StatisticsCacheFunc,
-};
-use query::object_storage::instrumented::{
-    InstrumentedObjectStoreMode, InstrumentedObjectStoreRegistry,
-};
-use query::{
-    DATAFUSION_CLI_VERSION, exec,
-    pool_type::PoolType,
-    print_format::PrintFormat,
-    print_options::{MaxRows, PrintOptions},
-};
-
-use clap::Parser;
-use datafusion::common::config_err;
-use datafusion::config::ConfigOptions;
-use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion_variant::{
     CastToVariantUdf, IsVariantNullUdf, JsonToVariantUdf, VariantContainsUdf, VariantGetFieldUdf,
     VariantGetUdf, VariantListConstruct, VariantListDelete, VariantListInsert,
     VariantNormalizeUdf, VariantObjectConstruct, VariantObjectDelete, VariantObjectInsert,
     VariantObjectKeys, VariantPretty, VariantToJsonUdf,
 };
-use mimalloc::MiMalloc;
 
-#[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
+use crate::catalog::DynamicObjectStoreCatalog;
+use crate::functions::{
+    ListFilesCacheFunc, MetadataCacheFunc, ParquetMetadataFunc, StatisticsCacheFunc,
+};
+use crate::object_storage::instrumented::{
+    InstrumentedObjectStoreMode, InstrumentedObjectStoreRegistry,
+};
+use crate::{
+    DATAFUSION_CLI_VERSION, exec,
+    pool_type::PoolType,
+    print_format::PrintFormat,
+    print_options::{MaxRows, PrintOptions},
+};
 
-#[derive(Debug, Parser, PartialEq)]
-#[clap(author, version, about, long_about= None)]
-struct Args {
-    #[clap(
+#[derive(Debug, Args, PartialEq)]
+pub struct ReplArgs {
+    #[arg(
         short = 'p',
         long,
         help = "Path to your data, default to current directory",
@@ -71,7 +52,7 @@ struct Args {
     )]
     data_path: Option<String>,
 
-    #[clap(
+    #[arg(
         short = 'b',
         long,
         help = "The batch size of each query, or use DataFusion default",
@@ -79,7 +60,7 @@ struct Args {
     )]
     batch_size: Option<usize>,
 
-    #[clap(
+    #[arg(
         short = 'c',
         long,
         num_args = 0..,
@@ -88,7 +69,7 @@ struct Args {
     )]
     command: Vec<String>,
 
-    #[clap(
+    #[arg(
         short = 'm',
         long,
         help = "The memory pool limitation (e.g. '10g'), default to None (no limit)",
@@ -96,7 +77,7 @@ struct Args {
     )]
     memory_limit: Option<usize>,
 
-    #[clap(
+    #[arg(
         short,
         long,
         num_args = 0..,
@@ -105,7 +86,7 @@ struct Args {
     )]
     file: Vec<String>,
 
-    #[clap(
+    #[arg(
         short = 'r',
         long,
         num_args = 0..,
@@ -115,41 +96,41 @@ struct Args {
     )]
     rc: Option<Vec<String>>,
 
-    #[clap(long, value_enum, default_value_t = PrintFormat::Automatic)]
+    #[arg(long, value_enum, default_value_t = PrintFormat::Automatic)]
     format: PrintFormat,
 
-    #[clap(
+    #[arg(
         short,
         long,
         help = "Reduce printing other than the results and work quietly"
     )]
     quiet: bool,
 
-    #[clap(
+    #[arg(
         long,
         help = "Specify the memory pool type 'greedy' or 'fair'",
         default_value_t = PoolType::Greedy
     )]
     mem_pool_type: PoolType,
 
-    #[clap(
+    #[arg(
         long,
         help = "The number of top memory consumers to display when query fails due to memory exhaustion. To disable memory consumer tracking, set this value to 0",
         default_value = "3"
     )]
     top_memory_consumers: usize,
 
-    #[clap(
+    #[arg(
         long,
         help = "The max number of rows to display for 'Table' format\n[possible values: numbers(0/10/...), inf(no limit)]",
         default_value = "40"
     )]
     maxrows: MaxRows,
 
-    #[clap(long, help = "Enables console syntax highlighting")]
+    #[arg(long, help = "Enables console syntax highlighting")]
     color: bool,
 
-    #[clap(
+    #[arg(
         short = 'd',
         long,
         help = "Available disk space for spilling queries (e.g. '10g'), default to None (uses DataFusion's default value of '100g')",
@@ -157,7 +138,7 @@ struct Args {
     )]
     disk_limit: Option<usize>,
 
-    #[clap(
+    #[arg(
         long,
         help = "Specify the default object_store_profiling mode, defaults to 'disabled'.\n[possible values: disabled, summary, trace]",
         default_value_t = InstrumentedObjectStoreMode::Disabled
@@ -165,21 +146,11 @@ struct Args {
     object_store_profiling: InstrumentedObjectStoreMode,
 }
 
-#[tokio::main]
-/// Calls [`main_inner`], then handles printing errors and returning the correct exit code
-pub async fn main() -> ExitCode {
-    if let Err(e) = main_inner().await {
-        println!("Error: {e}");
-        return ExitCode::FAILURE;
-    }
-
-    ExitCode::SUCCESS
-}
-
-/// Main CLI entrypoint
-async fn main_inner() -> Result<()> {
+/// Run the DataFusion + datafusion-variant REPL/CLI (REPL if no `-c`/`-f`,
+/// one-shot otherwise), same behavior as upstream `datafusion-cli` plus the
+/// registered Variant functions and `:` operator.
+pub async fn run(args: ReplArgs) -> Result<()> {
     env_logger::init();
-    let args = Args::parse();
 
     if !args.quiet {
         println!("DataFusion CLI v{DATAFUSION_CLI_VERSION} (+ datafusion-variant)");
@@ -291,7 +262,7 @@ async fn main_inner() -> Result<()> {
     }
 
     // register Databricks/Snowflake-style `record:path` shorthand for variant_get
-    ctx.register_expr_planner(Arc::new(query::variant_colon::VariantColonOperatorPlanner))?;
+    ctx.register_expr_planner(Arc::new(crate::variant_colon::VariantColonOperatorPlanner))?;
 
     let mut print_options = PrintOptions {
         format: args.format,
@@ -341,7 +312,7 @@ async fn main_inner() -> Result<()> {
 
 /// Get the session configuration based on the provided arguments
 /// and environment settings.
-fn get_session_config(args: &Args) -> Result<SessionConfig> {
+fn get_session_config(args: &ReplArgs) -> Result<SessionConfig> {
     // Read options from environment variables and merge with command line options
     let mut config_options = ConfigOptions::from_env()?;
 
@@ -378,7 +349,7 @@ fn get_session_config(args: &Args) -> Result<SessionConfig> {
     Ok(session_config)
 }
 
-fn parse_valid_file(dir: &str) -> Result<String, String> {
+fn parse_valid_file(dir: &str) -> std::result::Result<String, String> {
     if Path::new(dir).is_file() {
         Ok(dir.to_string())
     } else {
@@ -386,7 +357,7 @@ fn parse_valid_file(dir: &str) -> Result<String, String> {
     }
 }
 
-fn parse_valid_data_dir(dir: &str) -> Result<String, String> {
+fn parse_valid_data_dir(dir: &str) -> std::result::Result<String, String> {
     if Path::new(dir).is_dir() {
         Ok(dir.to_string())
     } else {
@@ -394,14 +365,14 @@ fn parse_valid_data_dir(dir: &str) -> Result<String, String> {
     }
 }
 
-fn parse_batch_size(size: &str) -> Result<usize, String> {
+fn parse_batch_size(size: &str) -> std::result::Result<usize, String> {
     match size.parse::<usize>() {
         Ok(size) if size > 0 => Ok(size),
         _ => Err(format!("Invalid batch size '{size}'")),
     }
 }
 
-fn parse_command(command: &str) -> Result<String, String> {
+fn parse_command(command: &str) -> std::result::Result<String, String> {
     if !command.is_empty() {
         Ok(command.to_string())
     } else {
@@ -430,7 +401,7 @@ impl ByteUnit {
     }
 }
 
-fn parse_size_string(size: &str, label: &str) -> Result<usize, String> {
+fn parse_size_string(size: &str, label: &str) -> std::result::Result<usize, String> {
     static BYTE_SUFFIXES: LazyLock<HashMap<&'static str, ByteUnit>> =
         LazyLock::new(|| {
             let mut m = HashMap::new();
@@ -471,11 +442,11 @@ fn parse_size_string(size: &str, label: &str) -> Result<usize, String> {
     }
 }
 
-pub fn extract_memory_pool_size(size: &str) -> Result<usize, String> {
+pub fn extract_memory_pool_size(size: &str) -> std::result::Result<usize, String> {
     parse_size_string(size, "memory pool size")
 }
 
-pub fn extract_disk_limit(size: &str) -> Result<usize, String> {
+pub fn extract_disk_limit(size: &str) -> std::result::Result<usize, String> {
     parse_size_string(size, "disk limit")
 }
 
@@ -493,7 +464,7 @@ mod tests {
     use object_store::memory::InMemory;
     use url::Url;
 
-    fn assert_conversion(input: &str, expected: Result<usize, String>) {
+    fn assert_conversion(input: &str, expected: std::result::Result<usize, String>) {
         let result = extract_memory_pool_size(input);
         match expected {
             Ok(v) => assert_eq!(result.unwrap(), v),
@@ -502,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_pool_size() -> Result<(), String> {
+    fn memory_pool_size() -> std::result::Result<(), String> {
         // Test basic sizes without suffix, assumed to be bytes
         assert_conversion("5", Ok(5));
         assert_conversion("100", Ok(100));
@@ -550,7 +521,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_parquet_metadata_works() -> Result<(), DataFusionError> {
+    async fn test_parquet_metadata_works() -> Result<()> {
         let ctx = SessionContext::new();
         ctx.register_udtf("parquet_metadata", Arc::new(ParquetMetadataFunc {}));
 
@@ -583,7 +554,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_parquet_metadata_works_with_strings() -> Result<(), DataFusionError> {
+    async fn test_parquet_metadata_works_with_strings() -> Result<()> {
         let ctx = SessionContext::new();
         ctx.register_udtf("parquet_metadata", Arc::new(ParquetMetadataFunc {}));
 
@@ -604,7 +575,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_metadata_cache() -> Result<(), DataFusionError> {
+    async fn test_metadata_cache() -> Result<()> {
         let ctx = SessionContext::new();
         ctx.register_udtf(
             "metadata_cache",
@@ -697,7 +668,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_statistics_cache_default() -> Result<(), DataFusionError> {
+    async fn test_statistics_cache_default() -> Result<()> {
         let ctx = SessionContext::new();
 
         ctx.register_udtf(
@@ -742,7 +713,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_list_files_cache() -> Result<(), DataFusionError> {
+    async fn test_list_files_cache() -> Result<()> {
         let list_files_cache = Arc::new(DefaultListFilesCache::new(
             1024,
             Some(Duration::from_secs(1)),
@@ -784,7 +755,7 @@ mod tests {
         ctx.sql("COPY (SELECT * FROM src_table) TO 'mem://test_table/1.parquet' STORED AS PARQUET").await?.collect().await?;
 
         ctx.sql(
-            "CREATE EXTERNAL TABLE test_table 
+            "CREATE EXTERNAL TABLE test_table
             STORED AS PARQUET
             LOCATION 'mem://test_table/'
         ",
