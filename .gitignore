@@ -1,2 +1,4 @@
 /target
 *.parquet
+file_0001.json.gz
+.idea

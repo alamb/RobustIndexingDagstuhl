@@ -1,11 +1,12 @@
 //! Stage 1: JSON-lines (gzip) -> Parquet with a Variant column.
 //!
-//! The whole JSON record is stored as a Variant. A configurable subset of
-//! fields ("shred fields") is additionally decomposed into typed columns
-//! nested inside that Variant column (Parquet Variant shredding), so that
-//! commonly-queried, always-present fields get normal columnar encoding and
-//! predicate pushdown while the rest of the (structurally variable) record
-//! stays available as semi-structured data.
+//! The whole JSON record is stored, untouched, as a Variant. A configurable
+//! subset of fields ("shred fields") is additionally extracted -- with
+//! `parquet_variant_compute::variant_get` -- into a separate, plain
+//! (non-Variant) `shredded` struct column, so that commonly-queried,
+//! always-present fields get normal columnar encoding, statistics and
+//! predicate pushdown, while the rest of the (structurally variable) record
+//! stays available as semi-structured data in the untouched Variant column.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -14,15 +15,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use arrow::array::{Array, ArrayRef, RecordBatch, StringArray, UInt64Array};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::array::{Array, ArrayRef, RecordBatch, StringArray, StructArray, UInt64Array};
+use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema};
 use clap::{Args, ValueEnum};
 use flate2::read::GzDecoder;
+use indicatif::{ProgressBar, ProgressStyle};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
-use parquet_variant_compute::{ShreddedSchemaBuilder, json_to_variant, shred_variant};
+use parquet_variant::VariantPath;
+use parquet_variant_compute::{GetOptions, json_to_variant, variant_get};
 
 /// Fields we know how to shred out of a bsky/JSONBench envelope, and the
 /// type we shred them to. `did`/`time_us`/`kind` are present on every
@@ -54,10 +57,11 @@ pub struct IngestArgs {
     #[arg(long, required_unless_present = "list_shred_fields")]
     output: Option<PathBuf>,
 
-    /// Comma separated list of dotted field paths to shred into typed
-    /// columns inside the Variant, or "none" to store every record as a
-    /// pure (unshredded) Variant. See --list-shred-fields for the set of
-    /// fields this demo knows how to shred.
+    /// Comma separated list of dotted field paths to extract into a
+    /// separate, plain `shredded` struct column (the `record` column is
+    /// always a full, untouched Variant regardless of this setting), or
+    /// "none" to skip the extra column entirely. See --list-shred-fields
+    /// for the set of fields this demo knows how to extract.
     #[arg(long, default_value = DEFAULT_SHRED_FIELDS)]
     shred_fields: String,
 
@@ -114,15 +118,24 @@ pub fn run(args: IngestArgs) -> Result<()> {
     let output = args.output.expect("required unless --list-shred-fields");
 
     let shred_fields = resolve_shred_fields(&args.shred_fields)?;
-    let shred_type = if shred_fields.is_empty() {
-        None
-    } else {
-        Some(build_shred_type(&shred_fields)?)
-    };
 
     let gz_file =
         File::open(&input).with_context(|| format!("opening input file {}", input.display()))?;
-    let reader = BufReader::new(GzDecoder::new(gz_file));
+    let compressed_len = gz_file
+        .metadata()
+        .with_context(|| format!("reading metadata for {}", input.display()))?
+        .len();
+
+    let progress = ProgressBar::new(compressed_len);
+    progress.set_style(
+        ProgressStyle::with_template(
+            "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, eta {eta}) -- {msg}",
+        )
+        .context("building progress bar style")?
+        .progress_chars("#>-"),
+    );
+
+    let reader = BufReader::new(GzDecoder::new(progress.wrap_read(gz_file)));
 
     let props = WriterProperties::builder()
         .set_compression(args.compression.into())
@@ -145,11 +158,12 @@ pub fn run(args: IngestArgs) -> Result<()> {
                 &mut writer,
                 &output,
                 &props,
-                shred_type.as_ref(),
+                &shred_fields,
                 &mut batch_lines,
                 &mut next_row_id,
             )?;
             total_rows += n as u64;
+            progress.set_message(format!("{total_rows} rows"));
             if args.limit.is_some_and(|limit| total_rows >= limit) {
                 break;
             }
@@ -160,12 +174,14 @@ pub fn run(args: IngestArgs) -> Result<()> {
             &mut writer,
             &output,
             &props,
-            shred_type.as_ref(),
+            &shred_fields,
             &mut batch_lines,
             &mut next_row_id,
         )?;
         total_rows += n as u64;
+        progress.set_message(format!("{total_rows} rows"));
     }
+    progress.finish_and_clear();
 
     match writer {
         Some(writer) => {
@@ -178,27 +194,22 @@ pub fn run(args: IngestArgs) -> Result<()> {
     Ok(())
 }
 
-/// Convert one batch of raw JSON-line strings into a `(row_id, record)`
-/// RecordBatch and write it out, lazily creating the ArrowWriter (whose
-/// schema depends on the Variant/shredding layout) from the first batch.
+/// Convert one batch of raw JSON-line strings into a `(row_id, shredded?,
+/// record)` RecordBatch and write it out, lazily creating the ArrowWriter
+/// (whose schema depends on which fields are shredded) from the first batch.
 /// Returns the number of rows written.
 fn flush_batch(
     writer: &mut Option<ArrowWriter<File>>,
     output: &Path,
     props: &WriterProperties,
-    shred_type: Option<&DataType>,
+    shred_fields: &[ShredField],
     lines: &mut Vec<String>,
     next_row_id: &mut u64,
 ) -> Result<usize> {
     let json_array: ArrayRef = Arc::new(StringArray::from(std::mem::take(lines)));
     let variant_array = json_to_variant(&json_array)?;
-    let record = match shred_type {
-        Some(shred_type) => shred_variant(&variant_array, shred_type)?,
-        None => variant_array,
-    };
-
-    let record_field = record.field("record");
-    let record_array: ArrayRef = record.into();
+    let record_field = variant_array.field("record");
+    let record_array: ArrayRef = variant_array.into();
     let n = record_array.len();
 
     let row_id_array: ArrayRef = Arc::new(UInt64Array::from_iter_values(
@@ -206,11 +217,21 @@ fn flush_batch(
     ));
     *next_row_id += n as u64;
 
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("row_id", DataType::UInt64, false),
-        record_field,
-    ]));
-    let batch = RecordBatch::try_new(schema.clone(), vec![row_id_array, record_array])?;
+    let mut fields = vec![Field::new("row_id", DataType::UInt64, false)];
+    let mut arrays: Vec<ArrayRef> = vec![row_id_array];
+
+    if let Some((shredded_field, shredded_array)) =
+        build_shredded_column(&record_array, shred_fields)?
+    {
+        fields.push(shredded_field);
+        arrays.push(shredded_array);
+    }
+
+    fields.push(record_field);
+    arrays.push(record_array);
+
+    let schema = Arc::new(Schema::new(fields));
+    let batch = RecordBatch::try_new(schema.clone(), arrays)?;
 
     if writer.is_none() {
         let file = File::create(output)
@@ -220,6 +241,63 @@ fn flush_batch(
     writer.as_mut().unwrap().write(&batch)?;
 
     Ok(n)
+}
+
+/// Extract `fields` out of `record` (the whole-record Variant) with
+/// `variant_get`, into a single plain (non-Variant) struct column named
+/// `shredded`. Fields with a dotted path (e.g. `commit.rev`) are grouped
+/// into a nested sub-struct named after their first path segment.
+fn build_shredded_column(
+    record: &ArrayRef,
+    fields: &[ShredField],
+) -> Result<Option<(Field, ArrayRef)>> {
+    if fields.is_empty() {
+        return Ok(None);
+    }
+
+    let mut top_level: Vec<(FieldRef, ArrayRef)> = Vec::new();
+    let mut groups: BTreeMap<&str, Vec<(FieldRef, ArrayRef)>> = BTreeMap::new();
+
+    for field in fields {
+        let array = get_shred_path(record, field.path, &field.data_type)?;
+        match field.path.split_once('.') {
+            None => top_level.push((
+                Arc::new(Field::new(field.path, field.data_type.clone(), field.nullable)),
+                array,
+            )),
+            Some((prefix, suffix)) => groups.entry(prefix).or_default().push((
+                Arc::new(Field::new(suffix, field.data_type.clone(), field.nullable)),
+                array,
+            )),
+        }
+    }
+
+    for (prefix, sub_fields) in groups {
+        let (sub_fields, sub_arrays): (Vec<_>, Vec<_>) = sub_fields.into_iter().unzip();
+        let group_array = StructArray::try_new(Fields::from(sub_fields), sub_arrays, None)
+            .with_context(|| format!("assembling shredded group '{prefix}'"))?;
+        top_level.push((
+            Arc::new(Field::new(prefix, group_array.data_type().clone(), false)),
+            Arc::new(group_array),
+        ));
+    }
+
+    let (fields, arrays): (Vec<_>, Vec<_>) = top_level.into_iter().unzip();
+    let fields = Fields::from(fields);
+    let shredded_array = StructArray::try_new(fields.clone(), arrays, None)
+        .context("assembling shredded column")?;
+    let shredded_field = Field::new("shredded", DataType::Struct(fields), false);
+    Ok(Some((shredded_field, Arc::new(shredded_array))))
+}
+
+/// Extract the value at `path` out of the whole-record `record` Variant
+/// array, cast to `data_type`. Missing paths come back as nulls.
+fn get_shred_path(record: &ArrayRef, path: &str, data_type: &DataType) -> Result<ArrayRef> {
+    let variant_path =
+        VariantPath::try_from(path).with_context(|| format!("parsing shred path '{path}'"))?;
+    let as_type = Arc::new(Field::new(path, data_type.clone(), true));
+    let options = GetOptions::new_with_path(variant_path).with_as_type(Some(as_type));
+    variant_get(record, options).with_context(|| format!("extracting shred path '{path}'"))
 }
 
 fn resolve_shred_fields(spec: &str) -> Result<Vec<ShredField>> {
@@ -247,16 +325,6 @@ fn resolve_shred_fields(spec: &str) -> Result<Vec<ShredField>> {
                 })
         })
         .collect()
-}
-
-fn build_shred_type(fields: &[ShredField]) -> Result<DataType> {
-    let mut builder = ShreddedSchemaBuilder::new();
-    for field in fields {
-        builder = builder
-            .with_path(field.path, (&field.data_type, field.nullable))
-            .with_context(|| format!("adding shred path '{}'", field.path))?;
-    }
-    Ok(builder.build())
 }
 
 fn print_summary(output: &Path, total_rows: u64, shred_fields: &[ShredField]) -> Result<()> {

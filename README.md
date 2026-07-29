@@ -33,6 +33,7 @@ cargo run --release -- ingest \
   --output /tmp/bsky.parquet
 ```
 
+This outputs a Parquet file with the default set of shredded fields (see below).
 ```
 Wrote 1000000 rows to /tmp/bsky.parquet
 File size: 115.34 MB
@@ -47,11 +48,6 @@ Per-column compressed size:
   record.typed_value.time_us.typed_value                       2.20 MB
   ...
 ```
-
-Note `record.typed_value.commit.value` — the shredded-but-still-variable
-leftover (mainly `commit.record`) — stays the largest column, which is the
-point: the demo shreds the stable envelope fields out and leaves the
-genuinely variable payload as Variant.
 
 ### See which fields can be shredded
 
@@ -97,3 +93,68 @@ cargo run -- ingest \
 - `--compression <uncompressed|snappy|zstd>` — Parquet compression codec (default zstd)
 
 Run `cargo run -- ingest --help` for the full list.
+
+
+## The Variant type, briefly
+
+A Variant is a single column type that can hold arbitrary JSON-shaped data (objects, arrays,
+strings, numbers, booleans, null) without a fixed schema, while still being stored/queried
+efficiently in a binary (metadata + value) encoding. It's useful for columns like event payloads,
+HTTP headers, or API responses where the shape varies row to row.
+
+In Arrow terms a Variant is a `Struct { metadata: Binary, value: Binary }` tagged with the
+`arrow.variant` extension type. You generally don't construct that struct by hand — you get a
+Variant column by calling `json_to_variant(...)` on a JSON string, or `cast_to_variant(...)` on
+any already-typed column.
+
+## Registered functions
+
+| Function | Purpose |
+|---|---|
+| `json_to_variant(json_string)` | Parse a JSON string into a Variant |
+| `cast_to_variant(any_value)` | Cast **any** Arrow value (struct, list, string, number, ...) into a Variant |
+| `variant_to_json(variant)` | Render a Variant back out as a JSON string |
+| `variant_pretty(variant)` | Debug-print a Variant's internal type tags (e.g. `Int8(30)`, `ShortString(...)`) — handy while exploring data |
+| `variant_get(variant, path)` | Get a value at a dotted/bracket path, e.g. `'user.name'`, `'[0]'` — returns a Variant |
+| `variant_get_field(variant, key [, type_hint])` | Get a single field by exact key (no dot-splitting); optional cast to a concrete type like `'Utf8'`/`'Int64'` |
+| `variant_contains(variant, path)` | Does the path/key exist? |
+| `is_variant_null(variant)` | Is this the JSON `null` variant? |
+| `variant_object_keys(variant)` | List an object's keys |
+| `variant_normalize(variant)` | Canonicalize an object's key ordering |
+| `variant_object_construct(k1, v1, k2, v2, ...)` | Build a Variant object from key/value pairs (values must be Variants) |
+| `variant_object_insert(variant, key, value)` | Return a new object with a key set/overwritten |
+| `variant_object_delete(variant, key)` | Return a new object with a key removed |
+| `variant_list_construct(v1, v2, ...)` | Build a Variant list |
+| `variant_list_insert(variant, value)` | Return a new list with a value appended |
+| `variant_list_delete(variant, index)` | Return a new list with the element at `index` removed |
+
+## Examples
+
+### 1. Convert JSON strings to Variant and back
+
+```sql
+> select variant_to_json(json_to_variant('{"name": "Alice", "age": 30}'));
++----------------------------------------------------------------+
+| variant_to_json(json_to_variant(Utf8("{"name": "Alice", "age": 30}"))) |
++----------------------------------------------------------------+
+| {"age":30,"name":"Alice"}                                       |
++----------------------------------------------------------------+
+```
+
+`variant_pretty` is useful while exploring, since it shows the underlying type of each value:
+
+```sql
+> select variant_pretty(json_to_variant('{"name": "Alice", "age": 30}'));
++----------------------------------------------------------------------+
+| {"age": Int8(30), "name": ShortString(ShortString("Alice"))}         |
++----------------------------------------------------------------------+
+```
+
+
+
+
+## Credit
+
+* [`apache/datafusion`](https://github.com/apache/datafusion) — DataFusion and `datafusion-cli`.
+* [`datafusion-contrib/datafusion-variant`](https://github.com/datafusion-contrib/datafusion-variant) —
+  the Variant scalar functions.

@@ -4,13 +4,17 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-arrow = { version = "59.1.0", features = ["canonical_extension_types"] }
-parquet = { version = "59.1.0", features = ["variant_experimental"] }
-parquet-variant = "59.1.0"
-parquet-variant-compute = "59.1.0"
+arrow = { version = "58.4.0", features = ["canonical_extension_types"] }
+parquet = { version = "58.4.0", features = ["variant_experimental"] }
+parquet-variant = "58.4.0"
+parquet-variant-compute = "58.4.0"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 flate2 = "1"
+indicatif = "0.18"
+datafusion = "54.1.0"
+datafusion-variant = { git = "https://github.com/datafusion-contrib/datafusion-variant.git", rev = "9e1c84698150eaef7b640f50f907dd8e585174f5" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [profile.release]
 debug = true
