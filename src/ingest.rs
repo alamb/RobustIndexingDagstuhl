@@ -8,25 +8,32 @@
 //! always-present fields get normal columnar encoding, statistics and
 //! predicate pushdown, while the rest of the (structurally variable) record
 //! stays available as semi-structured data in the untouched Variant column.
+//!
+//! Multiple input files are ingested in parallel, up to one per CPU core,
+//! each with its own progress bar; per-file statistics are aggregated into a
+//! single summary printed at the end rather than one per file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::{Context, Result, bail};
 use arrow::array::{Array, ArrayRef, RecordBatch, StringArray, StructArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema};
 use clap::{Args, ValueEnum};
 use flate2::read::GzDecoder;
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet_variant::VariantPath;
 use parquet_variant_compute::{GetOptions, json_to_variant, variant_get};
+
+use crate::index::{self, DistinctValuesBuilder, IndexBuilder};
 
 /// Fields we know how to shred out of a bsky/JSONBench envelope, and the
 /// type we shred them to. `did`/`time_us`/`kind` are present on every
@@ -59,8 +66,8 @@ pub struct IngestArgs {
     /// Path to the output Parquet file. If --input resolves to more than one
     /// file, this is instead a directory that gets one same-named .parquet
     /// file per input file (created if it doesn't already exist)
-    #[arg(long, required_unless_present = "list_shred_fields")]
-    output: Option<PathBuf>,
+    #[arg(long, default_value = "bsky")]
+    output: PathBuf,
 
     /// Comma separated list of dotted field paths to extract into
     /// separate, plain top-level columns (dotted paths like `commit.rev`
@@ -75,6 +82,13 @@ pub struct IngestArgs {
     /// Print the known shreddable fields and exit
     #[arg(long, default_value_t = false)]
     list_shred_fields: bool,
+
+    /// Dotted field path to build a distinct-values index on (embedded in
+    /// the output Parquet file's footer -- see `query`'s `SELECT DISTINCT
+    /// <field>` handling). May be given more than once; must be one of the
+    /// known shreddable fields (see --list-shred-fields) and must be Utf8.
+    #[arg(long = "distinct-index-field")]
+    distinct_index_field: Vec<String>,
 
     /// Number of JSON records per Arrow RecordBatch / Parquet write
     #[arg(long, default_value_t = 8192)]
@@ -122,61 +136,105 @@ pub fn run(args: IngestArgs) -> Result<()> {
     }
 
     let input = args.input.clone().expect("required unless --list-shred-fields");
-    let output = args.output.clone().expect("required unless --list-shred-fields");
+    let output = args.output.clone();
     let shred_fields = resolve_shred_fields(&args.shred_fields)?;
+    let index_fields = resolve_index_fields(&args.distinct_index_field)?;
 
     let input_files = discover_input_files(&input)?;
+    let single_file_mode = input_files.len() == 1;
 
-    if input_files.len() == 1 {
-        ingest_one_file(&input_files[0], &output, &shred_fields, &args)?;
-        return Ok(());
-    }
-
-    if output.is_file() {
-        bail!(
-            "--output {} is an existing file, but --input {} resolved to {} files -- \
-             --output must be a directory",
-            output.display(),
-            input.display(),
-            input_files.len()
-        );
-    }
-    std::fs::create_dir_all(&output)
-        .with_context(|| format!("creating output directory {}", output.display()))?;
-
-    let mut total_rows: u64 = 0;
-    let mut failed: Vec<PathBuf> = Vec::new();
-    for (i, input_file) in input_files.iter().enumerate() {
-        let output_file = output.join(parquet_output_name(input_file));
-        println!(
-            "[{}/{}] {} -> {}",
-            i + 1,
-            input_files.len(),
-            input_file.display(),
-            output_file.display()
-        );
-        // Don't let one bad file (corrupt data, an unsupported edge case, ...)
-        // abort the whole batch -- report it and keep going.
-        match ingest_one_file(input_file, &output_file, &shred_fields, &args) {
-            Ok(rows) => total_rows += rows,
-            Err(e) => {
-                eprintln!("Error ingesting {}: {e:#}", input_file.display());
-                // don't leave a truncated/invalid .parquet file behind for a
-                // failed input -- the ArrowWriter may already have created
-                // one and written a header before hitting the error.
-                let _ = std::fs::remove_file(&output_file);
-                failed.push(input_file.clone());
-            }
+    if !single_file_mode {
+        if output.is_file() {
+            bail!(
+                "--output {} is an existing file, but --input {} resolved to {} files -- \
+                 --output must be a directory",
+                output.display(),
+                input.display(),
+                input_files.len()
+            );
         }
-        println!();
+        std::fs::create_dir_all(&output)
+            .with_context(|| format!("creating output directory {}", output.display()))?;
     }
 
-    println!(
-        "Wrote {total_rows} rows across {} of {} files to {}",
-        input_files.len() - failed.len(),
-        input_files.len(),
-        output.display()
+    let num_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(input_files.len());
+
+    let queue: Mutex<VecDeque<PathBuf>> = Mutex::new(input_files.iter().cloned().collect());
+    let (tx, rx) = mpsc::channel::<(PathBuf, PathBuf, Result<FileStats>)>();
+    let multi = MultiProgress::new();
+
+    let overall = multi.add(ProgressBar::new(input_files.len() as u64));
+    overall.set_style(
+        ProgressStyle::with_template("{prefix:.bold} [{elapsed_precise}] files {pos}/{len}")
+            .context("building progress bar style")?,
     );
+    overall.set_prefix("overall");
+
+    let (mut stats, mut failed, ok_count) = std::thread::scope(|scope| -> Result<_> {
+        for _ in 0..num_workers {
+            let tx = tx.clone();
+            let queue = &queue;
+            let multi = &multi;
+            let output = &output;
+            let shred_fields = &shred_fields;
+            let index_fields = &index_fields;
+            let args = &args;
+            scope.spawn(move || {
+                loop {
+                    let input_file = queue.lock().unwrap().pop_front();
+                    let Some(input_file) = input_file else { break };
+                    let output_file = if single_file_mode {
+                        output.clone()
+                    } else {
+                        output.join(parquet_output_name(&input_file))
+                    };
+
+                    let bar = multi.add(ProgressBar::new(0));
+                    let result =
+                        ingest_one_file(&input_file, &output_file, shred_fields, index_fields, args, &bar);
+                    multi.remove(&bar);
+
+                    if tx.send((input_file, output_file, result)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        // Drop our own sender so the receive loop below ends once every
+        // worker (each holding its own clone) has finished.
+        drop(tx);
+
+        let mut stats = AggregateStats::default();
+        let mut failed: Vec<PathBuf> = Vec::new();
+        let mut ok_count = 0usize;
+        for (input_file, output_file, result) in rx {
+            match result {
+                Ok(file_stats) => {
+                    stats.add(file_stats);
+                    ok_count += 1;
+                }
+                Err(e) => {
+                    eprintln!("Error ingesting {}: {e:#}", input_file.display());
+                    // don't leave a truncated/invalid .parquet file behind for a
+                    // failed input -- the ArrowWriter may already have created
+                    // one and written a header before hitting the error.
+                    let _ = std::fs::remove_file(&output_file);
+                    failed.push(input_file);
+                }
+            }
+            overall.inc(1);
+        }
+        failed.sort();
+        Ok((stats, failed, ok_count))
+    })?;
+    overall.finish_and_clear();
+    let _ = &mut stats; // silence unused-mut across the branches below
+
+    print_aggregate_summary(&output, &stats, &shred_fields, &index_fields, ok_count, input_files.len());
+
     if !failed.is_empty() {
         println!("\n{} file(s) failed to ingest:", failed.len());
         for path in &failed {
@@ -219,31 +277,89 @@ fn parquet_output_name(input: &Path) -> PathBuf {
     PathBuf::from(format!("{stem}.parquet"))
 }
 
+/// A `Read` wrapper that counts the total number of bytes read through it.
+struct CountingReader<R> {
+    inner: R,
+    count: Arc<AtomicU64>,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.count.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+/// Per-file statistics, merged into an [`AggregateStats`] once the file
+/// finishes.
+struct FileStats {
+    rows: u64,
+    compressed_bytes: u64,
+    uncompressed_bytes: u64,
+    output_bytes: u64,
+    column_sizes: BTreeMap<String, i64>,
+}
+
+/// Statistics summed across every input file, printed once at the end
+/// instead of after each individual file.
+#[derive(Default)]
+struct AggregateStats {
+    rows: u64,
+    compressed_bytes: u64,
+    uncompressed_bytes: u64,
+    output_bytes: u64,
+    column_sizes: BTreeMap<String, i64>,
+}
+
+impl AggregateStats {
+    fn add(&mut self, file: FileStats) {
+        self.rows += file.rows;
+        self.compressed_bytes += file.compressed_bytes;
+        self.uncompressed_bytes += file.uncompressed_bytes;
+        self.output_bytes += file.output_bytes;
+        for (path, size) in file.column_sizes {
+            *self.column_sizes.entry(path).or_insert(0) += size;
+        }
+    }
+}
+
+fn progress_style() -> Result<ProgressStyle> {
+    Ok(ProgressStyle::with_template(
+        "{prefix:20.bold} {spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}) {msg}",
+    )
+    .context("building progress bar style")?
+    .progress_chars("#>-"))
+}
+
 /// Ingest a single gzipped JSON-lines file into a single Parquet file.
-/// Returns the number of rows written.
+/// `progress` is a bar already registered with the caller's `MultiProgress`;
+/// this function owns its style/length/messages for the duration of the call.
 fn ingest_one_file(
     input: &Path,
     output: &Path,
     shred_fields: &[ShredField],
+    index_fields: &[ShredField],
     args: &IngestArgs,
-) -> Result<u64> {
+    progress: &ProgressBar,
+) -> Result<FileStats> {
     let gz_file =
         File::open(input).with_context(|| format!("opening input file {}", input.display()))?;
-    let compressed_len = gz_file
+    let compressed_bytes = gz_file
         .metadata()
         .with_context(|| format!("reading metadata for {}", input.display()))?
         .len();
 
-    let progress = ProgressBar::new(compressed_len);
-    progress.set_style(
-        ProgressStyle::with_template(
-            "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, eta {eta}) -- {msg}",
-        )
-        .context("building progress bar style")?
-        .progress_chars("#>-"),
-    );
+    progress.set_length(compressed_bytes);
+    progress.set_style(progress_style()?);
+    progress.set_prefix(input.file_name().unwrap_or_default().to_string_lossy().into_owned());
 
-    let reader = BufReader::new(GzDecoder::new(progress.wrap_read(gz_file)));
+    let uncompressed_bytes = Arc::new(AtomicU64::new(0));
+    let counting_reader = CountingReader {
+        inner: GzDecoder::new(progress.wrap_read(gz_file)),
+        count: Arc::clone(&uncompressed_bytes),
+    };
+    let reader = BufReader::new(counting_reader);
 
     let props = WriterProperties::builder()
         .set_compression(args.compression.into())
@@ -253,6 +369,10 @@ fn ingest_one_file(
     let mut batch_lines: Vec<String> = Vec::with_capacity(args.batch_size);
     let mut next_row_id: u64 = 0;
     let mut total_rows: u64 = 0;
+    let mut index_builders: Vec<IndexBuilder> = index_fields
+        .iter()
+        .map(|f| IndexBuilder::DistinctValues(DistinctValuesBuilder::new(f.path)))
+        .collect();
 
     for line in reader.lines() {
         let line = line.context("reading a line of input")?;
@@ -267,6 +387,7 @@ fn ingest_one_file(
                 output,
                 &props,
                 shred_fields,
+                &mut index_builders,
                 &mut batch_lines,
                 &mut next_row_id,
             )?;
@@ -283,6 +404,7 @@ fn ingest_one_file(
             output,
             &props,
             shred_fields,
+            &mut index_builders,
             &mut batch_lines,
             &mut next_row_id,
         )?;
@@ -291,15 +413,25 @@ fn ingest_one_file(
     }
     progress.finish_and_clear();
 
-    match writer {
-        Some(writer) => {
-            writer.close()?;
-        }
+    let mut writer = match writer {
+        Some(writer) => writer,
         None => bail!("input file {} contained no records", input.display()),
-    }
+    };
+    index::embed_indexes(&mut writer, index_builders)?;
+    writer.close()?;
 
-    print_summary(output, total_rows, shred_fields)?;
-    Ok(total_rows)
+    let output_bytes = std::fs::metadata(output)
+        .with_context(|| format!("reading metadata for {}", output.display()))?
+        .len();
+    let column_sizes = read_column_sizes(output)?;
+
+    Ok(FileStats {
+        rows: total_rows,
+        compressed_bytes,
+        uncompressed_bytes: uncompressed_bytes.load(Ordering::Relaxed),
+        output_bytes,
+        column_sizes,
+    })
 }
 
 /// Convert one batch of raw JSON-line strings into a `(row_id, ...shredded,
@@ -311,6 +443,7 @@ fn flush_batch(
     output: &Path,
     props: &WriterProperties,
     shred_fields: &[ShredField],
+    index_builders: &mut [IndexBuilder],
     lines: &mut Vec<String>,
     next_row_id: &mut u64,
 ) -> Result<usize> {
@@ -324,6 +457,11 @@ fn flush_batch(
         *next_row_id..*next_row_id + n as u64,
     ));
     *next_row_id += n as u64;
+
+    for builder in index_builders.iter_mut() {
+        let values = get_shred_path(&record_array, builder.field(), &DataType::Utf8)?;
+        builder.observe(&values)?;
+    }
 
     let mut fields = vec![Field::new("row_id", DataType::UInt64, false)];
     let mut arrays: Vec<ArrayRef> = vec![row_id_array];
@@ -397,46 +535,52 @@ fn get_shred_path(record: &ArrayRef, path: &str, data_type: &DataType) -> Result
     variant_get(record, options).with_context(|| format!("extracting shred path '{path}'"))
 }
 
+fn lookup_known_field(name: &str) -> Result<ShredField> {
+    KNOWN_FIELDS
+        .iter()
+        .find(|(path, ..)| *path == name)
+        .map(|(path, data_type, nullable)| ShredField {
+            path,
+            data_type: data_type.clone(),
+            nullable: *nullable,
+        })
+        .ok_or_else(|| {
+            let known: Vec<_> = KNOWN_FIELDS.iter().map(|(p, ..)| *p).collect();
+            anyhow::anyhow!("unknown field '{name}'. Known fields: {}", known.join(", "))
+        })
+}
+
 fn resolve_shred_fields(spec: &str) -> Result<Vec<ShredField>> {
     let spec = spec.trim();
     if spec.is_empty() || spec.eq_ignore_ascii_case("none") {
         return Ok(Vec::new());
     }
-    spec.split(',')
-        .map(str::trim)
+    spec.split(',').map(str::trim).map(lookup_known_field).collect()
+}
+
+/// Resolve `--distinct-index-field` values into known fields, checked
+/// up front for a Utf8 type (the only kind [`index::DistinctValuesBuilder`]
+/// currently supports).
+fn resolve_index_fields(specs: &[String]) -> Result<Vec<ShredField>> {
+    specs
+        .iter()
         .map(|name| {
-            KNOWN_FIELDS
-                .iter()
-                .find(|(path, ..)| *path == name)
-                .map(|(path, data_type, nullable)| ShredField {
-                    path,
-                    data_type: data_type.clone(),
-                    nullable: *nullable,
-                })
-                .ok_or_else(|| {
-                    let known: Vec<_> = KNOWN_FIELDS.iter().map(|(p, ..)| *p).collect();
-                    anyhow::anyhow!(
-                        "unknown shred field '{name}'. Known fields: {}",
-                        known.join(", ")
-                    )
-                })
+            let field = lookup_known_field(name)?;
+            if field.data_type != DataType::Utf8 {
+                bail!(
+                    "--distinct-index-field '{name}': distinct-values index only supports \
+                     Utf8 fields, but '{name}' is {:?}",
+                    field.data_type
+                );
+            }
+            Ok(field)
         })
         .collect()
 }
 
-fn print_summary(output: &Path, total_rows: u64, shred_fields: &[ShredField]) -> Result<()> {
-    let file_size = std::fs::metadata(output)?.len();
-
-    println!();
-    println!("Wrote {total_rows} rows to {}", output.display());
-    println!("File size: {}", human_bytes(file_size));
-    if shred_fields.is_empty() {
-        println!("Shredded fields: none (pure Variant column)");
-    } else {
-        let names: Vec<_> = shred_fields.iter().map(|f| f.path).collect();
-        println!("Shredded fields: {}", names.join(", "));
-    }
-
+/// Read a freshly-written Parquet file's footer and sum each column's
+/// compressed size across all of its row groups.
+fn read_column_sizes(output: &Path) -> Result<BTreeMap<String, i64>> {
     let file = File::open(output)?;
     let reader = SerializedFileReader::new(file)?;
     let metadata = reader.metadata();
@@ -447,16 +591,46 @@ fn print_summary(output: &Path, total_rows: u64, shred_fields: &[ShredField]) ->
             *sizes.entry(column.column_path().string()).or_insert(0) += column.compressed_size();
         }
     }
+    Ok(sizes)
+}
 
+fn print_aggregate_summary(
+    output: &Path,
+    stats: &AggregateStats,
+    shred_fields: &[ShredField],
+    index_fields: &[ShredField],
+    ok_files: usize,
+    total_files: usize,
+) {
     println!();
-    println!("Per-column compressed size:");
-    let mut sorted: Vec<_> = sizes.into_iter().collect();
-    sorted.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
-    for (path, size) in sorted {
-        println!("  {path:<60} {}", human_bytes(size as u64));
+    println!(
+        "Wrote {} rows across {ok_files} of {total_files} file(s) to {}",
+        stats.rows,
+        output.display()
+    );
+    println!("Input size (.gz):      {}", human_bytes(stats.compressed_bytes));
+    println!("Input size (JSON):     {}", human_bytes(stats.uncompressed_bytes));
+    println!("Output size (parquet): {}", human_bytes(stats.output_bytes));
+    if shred_fields.is_empty() {
+        println!("Shredded fields: none (pure Variant column)");
+    } else {
+        let names: Vec<_> = shred_fields.iter().map(|f| f.path).collect();
+        println!("Shredded fields: {}", names.join(", "));
+    }
+    if index_fields.is_empty() {
+        println!("Distinct-values indexes: none");
+    } else {
+        let names: Vec<_> = index_fields.iter().map(|f| f.path).collect();
+        println!("Distinct-values indexes: {}", names.join(", "));
     }
 
-    Ok(())
+    println!();
+    println!("Per-column compressed size (aggregate across all files):");
+    let mut sorted: Vec<_> = stats.column_sizes.iter().collect();
+    sorted.sort_by_key(|(_, size)| std::cmp::Reverse(**size));
+    for (path, size) in sorted {
+        println!("  {path:<60} {}", human_bytes(*size as u64));
+    }
 }
 
 fn human_bytes(bytes: u64) -> String {

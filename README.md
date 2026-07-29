@@ -39,39 +39,13 @@ cargo run --release -- ingest \
   --output /tmp/bsky.parquet
 ```
 
-This outputs a Parquet file with the default set of shredded fields (see below).
-The `record` column always holds the complete, untouched record as a Variant;
-`--shred-fields` additionally extracts each requested field into its own
-plain top-level column (dotted paths like `commit.rev` are grouped into a
-nested `commit` struct column) so they get ordinary Parquet statistics and
-predicate/row-group pruning, at the cost of storing that data twice:
-```
-Wrote 1000000 rows to /tmp/bsky.parquet
-File size: 182.77 MB
-Shredded fields: did, time_us, kind, commit.rev, commit.operation, commit.collection, commit.rkey, commit.cid
-
-Per-column compressed size:
-  record.value                                                 125.69 MB
-  commit.cid                                                   30.63 MB
-  did                                                          11.79 MB
-  commit.rkey                                                  5.40 MB
-  commit.rev                                                   4.99 MB
-  time_us                                                      2.20 MB
-  row_id                                                       1.22 MB
-  record.metadata                                              423.47 KB
-  commit.collection                                            257.23 KB
-  commit.operation                                             75.49 KB
-  kind                                                         14.82 KB
-```
 
 ## Convert all files to Parquet
 
-`--input` also accepts a directory: every `*.gz` file in it is ingested, and since there's more
-than one input file, `--output` becomes a directory too (created if it doesn't already exist),
-gaining one same-named `.parquet` file per input file:
+`--input` also accepts a directory:
 
 ```bash
-mkdir -p bsky_parquet
+mkdir -p bsky
 cargo run --release -- ingest --input bsky_json --output bsky_parquet
 ```
 
@@ -136,6 +110,27 @@ cargo run -- ingest \
   --output /tmp/bsky_small.parquet \
   --limit 5000 --batch-size 1000
 ```
+
+### Build a distinct-values index on a field
+
+`--distinct-index-field` embeds a field's distinct-values index into the
+output Parquet file's footer -- one file's worth of distinct values, right
+next to the row groups they're drawn from -- following the pattern from
+[Embedding User-Defined Indexes in Apache Parquet Files](https://datafusion.apache.org/blog/2025/07/14/user-defined-parquet-indexes/).
+It's the first of what should grow into a small family of embedded index
+kinds (see `src/index.rs`); today it only supports Utf8 fields among the
+known shreddable fields (see `--list-shred-fields`):
+
+```bash
+cargo run --release -- ingest \
+  --input file_0001.json.gz \
+  --output /tmp/bsky.parquet \
+  --distinct-index-field kind
+```
+
+Pass it more than once to index multiple fields. `query`'s `SELECT DISTINCT
+<field> FROM <table>` reads this index back to answer the query without
+scanning any row group data -- see the Query CLI section below.
 
 ### Other flags
 
@@ -252,6 +247,42 @@ directly as plain columns (e.g. `commit.collection = '...'`), which -- unlike
 `variant_get` -- is eligible for real pruning once indexes/statistics exist.
 
 Run `cargo run -- query --help` for the full list of flags.
+
+### `SELECT DISTINCT <field>` from an embedded index
+
+If every input file was ingested with `--distinct-index-field <field>` (see
+above), `SELECT DISTINCT <field> FROM <table>` is answered straight from
+each file's embedded index -- no row group data is scanned at all:
+
+```bash
+cargo run --release -- query --input /tmp/bsky_dir --query "SELECT DISTINCT kind FROM bsky"
+```
+
+```
+Query: SELECT DISTINCT kind FROM bsky
+
+Served from the embedded distinct-values index for 'kind' -- no row groups scanned.
+
+  commit
+  identity
+  account
+
+Input files: 1
+Input files after pruning: 0
+Rows pruned: 1,000,000
+Input rows: 1,000,000
+Rows scanned: 0
+Rows filtered: 0
+
+Rows returned: 3
+Query latency: 1.2ms
+```
+
+If any input file is missing the index for that field, this falls back to a
+normal (unindexed) scan instead, same as any other query. This is currently
+special-cased in `query.rs` rather than going through a general DataFusion
+`TableProvider`/pruning integration -- see `src/index.rs` for the embedding
+format shared with `ingest`.
 
 ## REPL
 
