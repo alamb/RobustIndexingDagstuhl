@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use arrow::array::{Array, Int64Array, RecordBatch, StringArray};
+use arrow::compute::concat_batches;
 use arrow::datatypes::DataType;
 use clap::Args;
 use datafusion::arrow::datatypes::Schema;
@@ -173,7 +174,17 @@ pub fn run(args: QueryArgs) -> Result<()> {
                      row selection instead of a full scan.\n",
                     search.field, search.term
                 );
-                let (rows_matched, files_scanned) = run_text_search(&per_file, &search.field)?;
+                const PREVIEW_LIMIT: usize = 5;
+                let total_matches: u64 = per_file.iter().map(|(_, ids)| ids.len() as u64).sum();
+                if total_matches > 0 {
+                    println!(
+                        "First {} of {} row(s):",
+                        (total_matches as usize).min(PREVIEW_LIMIT),
+                        total_matches
+                    );
+                }
+                let (rows_matched, files_scanned) =
+                    run_text_search(&per_file, &search.field, PREVIEW_LIMIT)?;
                 println!();
                 print_text_index_report(
                     input_files,
@@ -424,12 +435,18 @@ fn row_selection_from_ids(row_ids: &BTreeSet<u64>, num_rows: u64) -> RowSelectio
     RowSelection::from(selectors)
 }
 
-/// Read back and print just the matched rows for a [`TextSearchQuery`]: for
+/// Read back and print just the first `preview_limit` matched rows for a
+/// [`TextSearchQuery`] (across all files, not per file), so the result can be
+/// eyeballed the same way as the full-scan path's [`print_row_preview`]. For
 /// each file with at least one match, a Parquet row-selected read (no other
 /// row in that file is ever decoded); files with zero matches are skipped
 /// entirely (per-file pruning) since `try_text_index_query` already
 /// determined they have none. Returns `(rows matched, files actually read)`.
-fn run_text_search(per_file: &[(PathBuf, BTreeSet<u64>)], field: &str) -> Result<(u64, usize)> {
+fn run_text_search(
+    per_file: &[(PathBuf, BTreeSet<u64>)],
+    field: &str,
+    preview_limit: usize,
+) -> Result<(u64, usize)> {
     let mut rows_matched = 0u64;
     let mut files_scanned = 0usize;
     for (path, row_ids) in per_file {
@@ -450,8 +467,12 @@ fn run_text_search(per_file: &[(PathBuf, BTreeSet<u64>)], field: &str) -> Result
         for batch in reader {
             let batch =
                 batch.with_context(|| format!("reading matched rows from {}", path.display()))?;
-            rows_matched += batch.num_rows() as u64;
-            print_matched_rows(&batch, field)?;
+            let batch_rows = batch.num_rows() as u64;
+            if rows_matched < preview_limit as u64 {
+                let take = (preview_limit as u64 - rows_matched).min(batch_rows) as usize;
+                print_matched_rows(&batch.slice(0, take), field)?;
+            }
+            rows_matched += batch_rows;
         }
     }
     Ok((rows_matched, files_scanned))
@@ -587,6 +608,7 @@ async fn run_query(
     progress.finish_and_clear();
 
     let output_rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
+    print_row_preview(&batches, output_rows, 5)?;
 
     let mut scan_metrics = ScanMetrics::default();
     accept(physical_plan.as_ref(), &mut scan_metrics)
@@ -595,6 +617,41 @@ async fn run_query(
 
     print_report(input_files, input_rows, &scan_metrics, output_rows, elapsed);
 
+    Ok(())
+}
+
+/// Print the first `limit` rows of a full-scan query's result, so it can be
+/// eyeballed the same way as the embedded-index paths' previews (see
+/// `run_text_search`). `total` is `batches`' total row count, already known
+/// to the caller; prints nothing if there are no rows at all.
+fn print_row_preview(batches: &[RecordBatch], total: u64, limit: usize) -> Result<()> {
+    if total == 0 {
+        return Ok(());
+    }
+
+    let mut collected = Vec::new();
+    let mut have = 0usize;
+    for batch in batches {
+        if have >= limit {
+            break;
+        }
+        let take = (limit - have).min(batch.num_rows());
+        collected.push(batch.slice(0, take));
+        have += take;
+    }
+    let schema = batches[0].schema();
+    let preview = concat_batches(&schema, &collected).context("concatenating preview rows")?;
+
+    println!(
+        "First {} of {} row(s):",
+        preview.num_rows(),
+        format_count(total)
+    );
+    println!(
+        "{}",
+        pretty_format_batches(&[preview]).context("formatting preview rows")?
+    );
+    println!();
     Ok(())
 }
 

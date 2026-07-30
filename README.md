@@ -46,12 +46,23 @@ target/release/rid query
 ```
 
 
-## Ingest with index
+## Ingest with index distinct index
 
 
 ./target/release/rid ingest --input bsky_json_5 --distinct-index-field kind --output bsky_idx
 
 ./target/release/rid query --example 4 --input bsky_idx
+
+## Ingest with full text and distinct index
+
+target/release/rid ingest --input bsky_json_5  --output bsky  # no index
+target/release/rid ingest --input bsky_json_5  --output bsky_idx  --text-index-field commit.record.text  --distinct-index-field kind
+
+
+2. Run the selective full-text example query (pruning)
+
+target/release/rid query --input bsky --example 5
+target/release/rid query --input bsky_idx --example 5
 
 
 
@@ -118,6 +129,8 @@ Pass it more than once to index multiple fields. `query`'s `SELECT DISTINCT
 <field> FROM <table>` reads this index back to answer the query without
 scanning any row group data -- see the Query CLI section below.
 
+
+
 ### Build a full-text index on a field
 
 `--text-index-field` embeds a [tantivy](https://github.com/quickwit-oss/tantivy)
@@ -130,16 +143,32 @@ field -- the interesting text field in this dataset, `commit.record.text`
 structure. Rows where the path isn't present (e.g. any non-`app.bsky.feed.post`
 row) are simply left out of the index:
 
-```bash
-cargo run --release -- ingest \
-  --input file_0001.json.gz \
-  --output /tmp/bsky.parquet \
-  --text-index-field commit.record.text
-```
 
-Pass it more than once to index multiple fields. `query` reads this index
-back to answer `... LIKE '%term%'` queries with real file- and row-level
-pruning instead of a full scan -- see the Query CLI section below.
+1. Ingest with both index kinds embedded:
+   target/release/rid ingest \
+   --input bsky_json_100 \
+   --output /tmp/bsky_demo \
+   --text-index-field commit.record.text \
+   --distinct-index-field commit.collection
+
+2. Run the selective full-text example query
+   target/release/rid query --input /tmp/bsky_demo --example 5
+   Look for Served from the embedded full-text index for 'commit.record.text' ... zero-match files pruned entirely and the Rows scanned: 14 / Rows pruned:
+   3,999,986 line in the report — that's the pruning payoff.
+
+3. Contrast with a full scan (same term, but via --query with an extra clause so it doesn't match the strict fast-path shape, forcing the normal
+   DataFusion path):
+   target/release/rid query --input /tmp/bsky_demo --query \
+   "SELECT * FROM bsky WHERE variant_get(record, 'commit.record.text', 'Utf8') LIKE '%voucher%' AND time_us > 0"
+
+4. This will scan all 4,000,000 rows and take noticeably longer — good side-by-side for the demo.
+
+5. Bonus — show a zero-match term prunes everything in milliseconds:
+   target/release/rid query --input /tmp/bsky_demo --query \
+   "SELECT * FROM bsky WHERE variant_get(record, 'commit.record.text', 'Utf8') LIKE '%zzznotarealword%'"
+
+
+
 
 ### Other flags
 
