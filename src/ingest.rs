@@ -90,6 +90,15 @@ pub struct IngestArgs {
     #[arg(long = "distinct-index-field")]
     distinct_index_field: Vec<String>,
 
+    /// Dotted field path (resolved against the whole-record Variant, e.g.
+    /// `commit.record.text`; unlike --distinct-index-field this need not be
+    /// a known shreddable field) to build an embedded tantivy full-text
+    /// index on, keyed by row_id. May be given more than once. Rows where
+    /// the path isn't present (e.g. `commit.record.text` on a non-post row)
+    /// are simply left out of the index.
+    #[arg(long = "text-index-field")]
+    text_index_field: Vec<String>,
+
     /// Number of JSON records per Arrow RecordBatch / Parquet write
     #[arg(long, default_value_t = 8192)]
     batch_size: usize,
@@ -139,6 +148,7 @@ pub fn run(args: IngestArgs) -> Result<()> {
     let output = args.output.clone();
     let shred_fields = resolve_shred_fields(&args.shred_fields)?;
     let index_fields = resolve_index_fields(&args.distinct_index_field)?;
+    let text_index_fields = resolve_text_index_fields(&args.text_index_field)?;
 
     let input_files = discover_input_files(&input)?;
     let single_file_mode = input_files.len() == 1;
@@ -181,6 +191,7 @@ pub fn run(args: IngestArgs) -> Result<()> {
             let output = &output;
             let shred_fields = &shred_fields;
             let index_fields = &index_fields;
+            let text_index_fields = &text_index_fields;
             let args = &args;
             scope.spawn(move || {
                 loop {
@@ -193,8 +204,15 @@ pub fn run(args: IngestArgs) -> Result<()> {
                     };
 
                     let bar = multi.add(ProgressBar::new(0));
-                    let result =
-                        ingest_one_file(&input_file, &output_file, shred_fields, index_fields, args, &bar);
+                    let result = ingest_one_file(
+                        &input_file,
+                        &output_file,
+                        shred_fields,
+                        index_fields,
+                        text_index_fields,
+                        args,
+                        &bar,
+                    );
                     multi.remove(&bar);
 
                     if tx.send((input_file, output_file, result)).is_err() {
@@ -234,7 +252,15 @@ pub fn run(args: IngestArgs) -> Result<()> {
     })?;
     overall.finish_and_clear();
 
-    print_aggregate_summary(&output, &stats, &shred_fields, &index_fields, ok_count, input_files.len());
+    print_aggregate_summary(
+        &output,
+        &stats,
+        &shred_fields,
+        &index_fields,
+        &text_index_fields,
+        ok_count,
+        input_files.len(),
+    );
 
     if !failed.is_empty() {
         println!("\n{} file(s) failed to ingest:", failed.len());
@@ -341,6 +367,7 @@ fn ingest_one_file(
     output: &Path,
     shred_fields: &[ShredField],
     index_fields: &[ShredField],
+    text_index_fields: &[String],
     args: &IngestArgs,
     progress: &ProgressBar,
 ) -> Result<FileStats> {
@@ -374,6 +401,9 @@ fn ingest_one_file(
         .iter()
         .map(|f| IndexBuilder::DistinctValues(DistinctValuesBuilder::new(f.path)))
         .collect();
+    for field in text_index_fields {
+        index_builders.push(IndexBuilder::FullText(index::TextIndexBuilder::new(field)?));
+    }
 
     for line in reader.lines() {
         let line = line.context("reading a line of input")?;
@@ -461,7 +491,7 @@ fn flush_batch(
 
     for builder in index_builders.iter_mut() {
         let values = get_shred_path(&record_array, builder.field(), &DataType::Utf8)?;
-        builder.observe(&values)?;
+        builder.observe(&row_id_array, &values)?;
     }
 
     let mut fields = vec![Field::new("row_id", DataType::UInt64, false)];
@@ -528,7 +558,7 @@ fn build_shredded_columns(
 
 /// Extract the value at `path` out of the whole-record `record` Variant
 /// array, cast to `data_type`. Missing paths come back as nulls.
-fn get_shred_path(record: &ArrayRef, path: &str, data_type: &DataType) -> Result<ArrayRef> {
+pub(crate) fn get_shred_path(record: &ArrayRef, path: &str, data_type: &DataType) -> Result<ArrayRef> {
     let variant_path =
         VariantPath::try_from(path).with_context(|| format!("parsing shred path '{path}'"))?;
     let as_type = Arc::new(Field::new(path, data_type.clone(), true));
@@ -579,6 +609,16 @@ fn resolve_index_fields(specs: &[String]) -> Result<Vec<ShredField>> {
         .collect()
 }
 
+/// Resolve `--text-index-field` values: unlike `--distinct-index-field`,
+/// these are dotted paths resolved against the whole-record Variant (not
+/// restricted to [`KNOWN_FIELDS`]), since the interesting text fields (e.g.
+/// `commit.record.text`) live inside `record`'s evolving, per-collection
+/// structure rather than as a shredded top-level column. Just trims
+/// whitespace; an unresolvable path fails when the first batch is indexed.
+fn resolve_text_index_fields(specs: &[String]) -> Result<Vec<String>> {
+    Ok(specs.iter().map(|s| s.trim().to_string()).collect())
+}
+
 /// Read a freshly-written Parquet file's footer and sum each column's
 /// compressed size across all of its row groups.
 fn read_column_sizes(output: &Path) -> Result<BTreeMap<String, i64>> {
@@ -600,6 +640,7 @@ fn print_aggregate_summary(
     stats: &AggregateStats,
     shred_fields: &[ShredField],
     index_fields: &[ShredField],
+    text_index_fields: &[String],
     ok_files: usize,
     total_files: usize,
 ) {
@@ -623,6 +664,11 @@ fn print_aggregate_summary(
     } else {
         let names: Vec<_> = index_fields.iter().map(|f| f.path).collect();
         println!("Distinct-values indexes: {}", names.join(", "));
+    }
+    if text_index_fields.is_empty() {
+        println!("Full-text indexes: none");
+    } else {
+        println!("Full-text indexes: {}", text_index_fields.join(", "));
     }
 
     println!();

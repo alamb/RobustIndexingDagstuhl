@@ -57,24 +57,51 @@ just this one query shape in `query.rs` rather than wiring a general
 
 
 
-## Stage 2 — Embedded full-text index (tantivy) for the free-text field(s)
+## Stage 2 — Embedded full-text index (tantivy) for the free-text field(s) (done)
 
 **Goal:** demonstrate a *local* (per-file) index living inside/alongside the
 Parquet file, following the DataFusion embedded-index blog pattern.
 
-- Build a tantivy index over `commit.record.text` (post text) for rows where
-  `commit.collection == app.bsky.feed.post`, keyed by row index/row-id.
-- Serialize the tantivy index segment(s) into a single blob, write it into
-  the Parquet file body before the footer (or as a sidecar file first if
-  that's simpler to bring up), record its offset/length in Parquet
-  key/value footer metadata.
-- Reader side: custom `TableProvider`/`ExecutionPlan` (or a standalone
-  binary-search-style CLI query first) that, given a text predicate
-  (`text LIKE '%...%'` / a search query), opens the embedded tantivy index,
-  gets matching row-ids, and turns that into row-group/row selection —
-  i.e. real predicate pushdown, not a full scan.
-- CLI: `cargo run -- search --input <out.parquet> --query <text>`
-- Deliverable: latency/rows-scanned comparison, full scan vs. index-assisted.
+Implemented the same way as Stage 3's distinct-values index: a new
+`IndexKind::FullText` variant and `TextIndexBuilder` in `src/index.rs`, sharing
+`embed_indexes`'s offset/length-in-footer plumbing rather than reworking it.
+
+`ingest --text-index-field <field>` (repeatable) builds a tantivy index per
+field during ingest, keyed by `row_id`. Unlike `--distinct-index-field`,
+`<field>` is a dotted path resolved against the whole-record Variant (not
+restricted to the known shredded fields), since the interesting text field
+for this dataset, `commit.record.text` (post text), only lives inside
+`record`'s evolving, per-collection structure; rows where the path isn't
+present (e.g. any non-`app.bsky.feed.post` row) are simply left out of the
+index, so no explicit `commit.collection` filter is needed. The tantivy index
+is built in-memory (`RamDirectory`, never touches disk); `TextIndexBuilder::finish`
+reads the directory's files back out and packs them into one self-describing
+blob (file bytes concatenated, followed by a JSON manifest of
+`{name, offset, length}`, followed by an 8-byte trailer pointing at the
+manifest) for `embed_indexes` to write into the Parquet body, same as the
+distinct-values index's JSON bytes.
+
+Reader side: `query`'s `run()` special-cases the exact shape `SELECT * FROM
+<table> WHERE variant_get(record, '<field>', 'Utf8') LIKE '%<term>%'`
+(deliberately as strict as the `SELECT DISTINCT` case -- extra predicates
+fall through to a normal scan rather than being silently dropped). For each
+input file, the embedded tantivy index is reopened in memory and searched
+for `<term>` (tokenized full-text search via tantivy's query parser, not
+literal substring matching -- close enough for a single bare word), giving
+matching `row_id`s. Files with zero matches are pruned entirely (never
+opened beyond the footer read the index lookup itself does); files with
+matches are read back with a Parquet `RowSelection` built from those
+`row_id`s (which double as physical row indices, per file), so only the
+matched rows are ever decoded -- real file- and row-level predicate
+pushdown, not a full scan. Falls back to a normal DataFusion scan if any
+input file lacks the index, same as Stage 3.
+
+Example query (`--example 5` / `text-index-search`): `... LIKE '%voucher%'`
+against `commit.record.text` -- selective enough (14 of 4,000,000 rows in
+the 4-file sample used to validate this) to show dramatic pruning: ~12ms
+for a zero-match term (all files pruned) vs. ~660ms for `voucher` (only the
+14 matching rows decoded) vs. several seconds for the equivalent full
+DataFusion scan.
 
 
 ## Stage 4 — PDX layout for the embedded vector index
