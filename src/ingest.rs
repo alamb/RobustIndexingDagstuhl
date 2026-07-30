@@ -139,12 +139,18 @@ pub fn run(args: IngestArgs) -> Result<()> {
     if args.list_shred_fields {
         println!("Known shreddable fields:");
         for (path, data_type, nullable) in KNOWN_FIELDS {
-            println!("  {path:<20} {data_type:?}{}", if *nullable { " (nullable)" } else { "" });
+            println!(
+                "  {path:<20} {data_type:?}{}",
+                if *nullable { " (nullable)" } else { "" }
+            );
         }
         return Ok(());
     }
 
-    let input = args.input.clone().expect("required unless --list-shred-fields");
+    let input = args
+        .input
+        .clone()
+        .expect("required unless --list-shred-fields");
     let output = args.output.clone();
     let shred_fields = resolve_shred_fields(&args.shred_fields)?;
     let index_fields = resolve_index_fields(&args.distinct_index_field)?;
@@ -237,7 +243,8 @@ pub fn run(args: IngestArgs) -> Result<()> {
                 Err(e) => {
                     // Plain eprintln! here gets clobbered by the progress bars'
                     // redraws; multi.println() prints above them instead.
-                    let _ = multi.println(format!("Error ingesting {}: {e:#}", input_file.display()));
+                    let _ =
+                        multi.println(format!("Error ingesting {}: {e:#}", input_file.display()));
                     // don't leave a truncated/invalid .parquet file behind for a
                     // failed input -- the ArrowWriter may already have created
                     // one and written a header before hitting the error.
@@ -267,7 +274,11 @@ pub fn run(args: IngestArgs) -> Result<()> {
         for (path, error) in &failed {
             println!("  {}: {error}", path.display());
         }
-        bail!("{} of {} input files failed to ingest", failed.len(), input_files.len());
+        bail!(
+            "{} of {} input files failed to ingest",
+            failed.len(),
+            input_files.len()
+        );
     }
     Ok(())
 }
@@ -281,7 +292,10 @@ fn discover_input_files(input: &Path) -> Result<Vec<PathBuf>> {
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.path())
             .filter(|path| path.is_file())
-            .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gz")))
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"))
+            })
             .collect();
         files.sort();
         if files.is_empty() {
@@ -291,14 +305,21 @@ fn discover_input_files(input: &Path) -> Result<Vec<PathBuf>> {
     } else if input.is_file() {
         Ok(vec![input.to_path_buf()])
     } else {
-        bail!("--input {} is neither a file nor a directory", input.display());
+        bail!(
+            "--input {} is neither a file nor a directory",
+            input.display()
+        );
     }
 }
 
 /// Derive an output Parquet filename from an input filename, stripping a
 /// trailing `.gz` and/or `.json` (e.g. `file_0001.json.gz` -> `file_0001.parquet`).
 fn parquet_output_name(input: &Path) -> PathBuf {
-    let file_name = input.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let file_name = input
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
     let stem = file_name.strip_suffix(".gz").unwrap_or(&file_name);
     let stem = stem.strip_suffix(".json").unwrap_or(stem);
     PathBuf::from(format!("{stem}.parquet"))
@@ -380,7 +401,13 @@ fn ingest_one_file(
 
     progress.set_length(compressed_bytes);
     progress.set_style(progress_style()?);
-    progress.set_prefix(input.file_name().unwrap_or_default().to_string_lossy().into_owned());
+    progress.set_prefix(
+        input
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    );
 
     let uncompressed_bytes = Arc::new(AtomicU64::new(0));
     let counting_reader = CountingReader {
@@ -558,7 +585,11 @@ fn build_shredded_columns(
 
 /// Extract the value at `path` out of the whole-record `record` Variant
 /// array, cast to `data_type`. Missing paths come back as nulls.
-pub(crate) fn get_shred_path(record: &ArrayRef, path: &str, data_type: &DataType) -> Result<ArrayRef> {
+pub(crate) fn get_shred_path(
+    record: &ArrayRef,
+    path: &str,
+    data_type: &DataType,
+) -> Result<ArrayRef> {
     let variant_path =
         VariantPath::try_from(path).with_context(|| format!("parsing shred path '{path}'"))?;
     let as_type = Arc::new(Field::new(path, data_type.clone(), true));
@@ -586,7 +617,10 @@ fn resolve_shred_fields(spec: &str) -> Result<Vec<ShredField>> {
     if spec.is_empty() || spec.eq_ignore_ascii_case("none") {
         return Ok(Vec::new());
     }
-    spec.split(',').map(str::trim).map(lookup_known_field).collect()
+    spec.split(',')
+        .map(str::trim)
+        .map(lookup_known_field)
+        .collect()
 }
 
 /// Resolve `--distinct-index-field` values into known fields, checked
@@ -650,8 +684,14 @@ fn print_aggregate_summary(
         stats.rows,
         output.display()
     );
-    println!("Input size (.gz):      {}", human_bytes(stats.compressed_bytes));
-    println!("Input size (JSON):     {}", human_bytes(stats.uncompressed_bytes));
+    println!(
+        "Input size (.gz):      {}",
+        human_bytes(stats.compressed_bytes)
+    );
+    println!(
+        "Input size (JSON):     {}",
+        human_bytes(stats.uncompressed_bytes)
+    );
     println!("Output size (parquet): {}", human_bytes(stats.output_bytes));
     if shred_fields.is_empty() {
         println!("Shredded fields: none (pure Variant column)");

@@ -52,12 +52,14 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanVisitor, accept};
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
 use datafusion_variant::{
     CastToVariantUdf, IsVariantNullUdf, JsonToVariantUdf, VariantContainsUdf, VariantGetFieldUdf,
-    VariantGetUdf, VariantListConstruct, VariantListDelete, VariantListInsert,
-    VariantNormalizeUdf, VariantObjectConstruct, VariantObjectDelete, VariantObjectInsert,
-    VariantObjectKeys, VariantPretty, VariantToJsonUdf,
+    VariantGetUdf, VariantListConstruct, VariantListDelete, VariantListInsert, VariantNormalizeUdf,
+    VariantObjectConstruct, VariantObjectDelete, VariantObjectInsert, VariantObjectKeys,
+    VariantPretty, VariantToJsonUdf,
 };
 use indicatif::{ProgressBar, ProgressStyle};
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector};
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
+};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 
 use crate::index;
@@ -171,8 +173,7 @@ pub fn run(args: QueryArgs) -> Result<()> {
                      row selection instead of a full scan.\n",
                     search.field, search.term
                 );
-                let (rows_matched, files_scanned) =
-                    run_text_search(&per_file, &search.field)?;
+                let (rows_matched, files_scanned) = run_text_search(&per_file, &search.field)?;
                 println!();
                 print_text_index_report(
                     input_files,
@@ -235,8 +236,7 @@ fn discover_parquet_files(dir: &Path) -> Result<Vec<PathBuf>> {
 fn total_input_rows(files: &[PathBuf]) -> Result<u64> {
     let mut total = 0u64;
     for path in files {
-        let file =
-            File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let reader = SerializedFileReader::new(file)
             .with_context(|| format!("reading parquet metadata for {}", path.display()))?;
         total += reader.metadata().file_metadata().num_rows() as u64;
@@ -326,7 +326,12 @@ fn try_distinct_index_query(files: &[PathBuf], field: &str) -> Result<Option<Vec
 /// Report for a query served entirely from an embedded index: no row groups
 /// (or even files, beyond their footers) were scanned. Shaped like
 /// `print_report`'s output so the two are directly comparable.
-fn print_index_report(input_files: usize, input_rows: u64, rows_returned: usize, elapsed: Duration) {
+fn print_index_report(
+    input_files: usize,
+    input_rows: u64,
+    rows_returned: usize,
+    elapsed: Duration,
+) {
     println!("Input files: {}", format_count(input_files as u64));
     println!("Input files after pruning: {}", format_count(0));
     println!("Rows pruned: {}", format_count(input_rows));
@@ -443,7 +448,8 @@ fn run_text_search(per_file: &[(PathBuf, BTreeSet<u64>)], field: &str) -> Result
             .with_context(|| format!("building row-selected reader for {}", path.display()))?;
 
         for batch in reader {
-            let batch = batch.with_context(|| format!("reading matched rows from {}", path.display()))?;
+            let batch =
+                batch.with_context(|| format!("reading matched rows from {}", path.display()))?;
             rows_matched += batch.num_rows() as u64;
             print_matched_rows(&batch, field)?;
         }
@@ -455,15 +461,30 @@ fn run_text_search(per_file: &[(PathBuf, BTreeSet<u64>)], field: &str) -> Result
 /// indexed field's text, extracted from the whole-record Variant the same
 /// way `ingest` does when building the index.
 fn print_matched_rows(batch: &RecordBatch, field: &str) -> Result<()> {
-    let did = batch.column_by_name("did").and_then(|c| c.as_any().downcast_ref::<StringArray>());
-    let time_us = batch.column_by_name("time_us").and_then(|c| c.as_any().downcast_ref::<Int64Array>());
-    let record = batch.column_by_name(VARIANT_COLUMN).context("matched batch missing 'record' column")?;
+    let did = batch
+        .column_by_name("did")
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+    let time_us = batch
+        .column_by_name("time_us")
+        .and_then(|c| c.as_any().downcast_ref::<Int64Array>());
+    let record = batch
+        .column_by_name(VARIANT_COLUMN)
+        .context("matched batch missing 'record' column")?;
     let text = get_shred_path(record, field, &DataType::Utf8)?;
-    let text = text.as_any().downcast_ref::<StringArray>().context("expected Utf8 text values")?;
+    let text = text
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .context("expected Utf8 text values")?;
 
     for i in 0..batch.num_rows() {
-        let did = did.filter(|a| a.is_valid(i)).map(|a| a.value(i)).unwrap_or("");
-        let time_us = time_us.filter(|a| a.is_valid(i)).map(|a| a.value(i)).unwrap_or(0);
+        let did = did
+            .filter(|a| a.is_valid(i))
+            .map(|a| a.value(i))
+            .unwrap_or("");
+        let time_us = time_us
+            .filter(|a| a.is_valid(i))
+            .map(|a| a.value(i))
+            .unwrap_or(0);
         let text = if text.is_valid(i) { text.value(i) } else { "" };
         println!("  did={did} time_us={time_us} text={text:?}");
     }
@@ -483,8 +504,14 @@ fn print_text_index_report(
     elapsed: Duration,
 ) {
     println!("Input files: {}", format_count(input_files as u64));
-    println!("Input files after pruning: {}", format_count(files_scanned as u64));
-    println!("Rows pruned: {}", format_count(input_rows.saturating_sub(rows_matched)));
+    println!(
+        "Input files after pruning: {}",
+        format_count(files_scanned as u64)
+    );
+    println!(
+        "Rows pruned: {}",
+        format_count(input_rows.saturating_sub(rows_matched))
+    );
     println!("Input rows: {}", format_count(input_rows));
     println!("Rows scanned: {}", format_count(rows_matched));
     println!("Rows filtered: {}", format_count(0));

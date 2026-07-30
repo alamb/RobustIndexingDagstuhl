@@ -189,9 +189,9 @@ pub async fn exec_from_repl(
                         },
                     }
                     // dialect might have changed
-                    rl.helper_mut().unwrap().set_dialect(
-                        &ctx.task_ctx().session_config().options().sql_parser.dialect,
-                    );
+                    rl.helper_mut()
+                        .unwrap()
+                        .set_dialect(&ctx.task_ctx().session_config().options().sql_parser.dialect);
                 }
             }
             Err(ReadlineError::Interrupted) => {
@@ -247,8 +247,8 @@ struct StatementExecutor {
 
 impl StatementExecutor {
     fn new(statement: Statement) -> Self {
-        let statement_for_retry = matches!(statement, Statement::CreateExternalTable(_))
-            .then(|| statement.clone());
+        let statement_for_retry =
+            matches!(statement, Statement::CreateExternalTable(_)).then(|| statement.clone());
 
         Self {
             statement,
@@ -270,8 +270,7 @@ impl StatementExecutor {
         let options = task_ctx.session_config().options();
 
         // Track memory usage for the query result if it's bounded
-        let reservation =
-            MemoryConsumer::new("DataFusion-Cli").register(task_ctx.memory_pool());
+        let reservation = MemoryConsumer::new("DataFusion-Cli").register(task_ctx.memory_pool());
 
         if physical_plan.boundedness().is_unbounded() {
             if physical_plan.pipeline_behavior() == EmissionType::Final {
@@ -326,8 +325,8 @@ impl StatementExecutor {
         ctx: &dyn CliSessionContext,
         print_options: &PrintOptions,
     ) -> Result<(datafusion::dataframe::DataFrame, AdjustedPrintOptions)> {
-        let adjusted = AdjustedPrintOptions::new(print_options.clone())
-            .with_statement(&self.statement);
+        let adjusted =
+            AdjustedPrintOptions::new(print_options.clone()).with_statement(&self.statement);
 
         let plan = create_plan(ctx, self.statement, false).await?;
         let adjusted = adjusted.with_plan(&plan);
@@ -341,9 +340,7 @@ impl StatementExecutor {
                 warn!(
                     "S3 region is incorrect, auto-detecting the correct region (this may be slow). Consider updating your region configuration."
                 );
-                let plan =
-                    create_plan(ctx, self.statement_for_retry.take().unwrap(), true)
-                        .await?;
+                let plan = create_plan(ctx, self.statement_for_retry.take().unwrap(), true).await?;
                 ctx.execute_logical_plan(plan).await
             }
             Err(e) => Err(e),
@@ -380,9 +377,7 @@ impl AdjustedPrintOptions {
         // all rows
         if matches!(
             plan,
-            LogicalPlan::Explain(_)
-                | LogicalPlan::DescribeTable(_)
-                | LogicalPlan::Analyze(_)
+            LogicalPlan::Explain(_) | LogicalPlan::DescribeTable(_) | LogicalPlan::Analyze(_)
         ) {
             self.inner.maxrows = MaxRows::Unlimited;
         }
@@ -581,8 +576,7 @@ mod tests {
     async fn create_object_store_table_http() -> Result<()> {
         // Should be OK
         let location = "http://example.com/file.parquet";
-        let sql =
-            format!("CREATE EXTERNAL TABLE test STORED AS PARQUET LOCATION '{location}'");
+        let sql = format!("CREATE EXTERNAL TABLE test STORED AS PARQUET LOCATION '{location}'");
         create_external_table_test(location, &sql).await?;
 
         Ok(())
@@ -711,8 +705,10 @@ mod tests {
         let location = "gcs://bucket/path/file.parquet";
 
         // for service_account_path
-        let sql = format!("CREATE EXTERNAL TABLE test STORED AS PARQUET
-            OPTIONS('gcp.service_account_path' '{service_account_path}') LOCATION '{location}'");
+        let sql = format!(
+            "CREATE EXTERNAL TABLE test STORED AS PARQUET
+            OPTIONS('gcp.service_account_path' '{service_account_path}') LOCATION '{location}'"
+        );
         let err = create_external_table_test(location, &sql)
             .await
             .unwrap_err();
@@ -743,8 +739,7 @@ mod tests {
         let location = "path/to/file.parquet";
 
         // Ensure that local files are also registered
-        let sql =
-            format!("CREATE EXTERNAL TABLE test STORED AS PARQUET LOCATION '{location}'");
+        let sql = format!("CREATE EXTERNAL TABLE test STORED AS PARQUET LOCATION '{location}'");
         create_external_table_test(location, &sql).await.unwrap();
 
         Ok(())

@@ -71,13 +71,17 @@ impl DistinctValuesBuilder {
     /// distinct set. `array` must already hold just this field's values
     /// (e.g. extracted from the record Variant), as a Utf8 array.
     fn observe(&mut self, array: &ArrayRef) -> Result<()> {
-        let strings = array.as_any().downcast_ref::<StringArray>().with_context(|| {
-            format!(
-                "distinct-values index on '{}': expected a Utf8 array",
-                self.field
-            )
-        })?;
-        self.values.extend(strings.iter().flatten().map(str::to_string));
+        let strings = array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .with_context(|| {
+                format!(
+                    "distinct-values index on '{}': expected a Utf8 array",
+                    self.field
+                )
+            })?;
+        self.values
+            .extend(strings.iter().flatten().map(str::to_string));
         Ok(())
     }
 }
@@ -147,9 +151,12 @@ impl TextIndexBuilder {
             .as_any()
             .downcast_ref::<UInt64Array>()
             .context("full-text index: expected a UInt64 row_id array")?;
-        let text = text.as_any().downcast_ref::<StringArray>().with_context(|| {
-            format!("full-text index on '{}': expected a Utf8 array", self.field)
-        })?;
+        let text = text
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .with_context(|| {
+                format!("full-text index on '{}': expected a Utf8 array", self.field)
+            })?;
         for (row_id, value) in row_ids.iter().zip(text.iter()) {
             let (Some(row_id), Some(value)) = (row_id, value) else {
                 continue;
@@ -171,7 +178,12 @@ impl TextIndexBuilder {
         // directory's files back out.
         drop(self.writer);
 
-        let mut files: Vec<PathBuf> = self.index.directory().list_managed_files().into_iter().collect();
+        let mut files: Vec<PathBuf> = self
+            .index
+            .directory()
+            .list_managed_files()
+            .into_iter()
+            .collect();
         files.sort();
 
         let mut blob = Vec::new();
@@ -307,7 +319,10 @@ fn read_index_bytes(path: &Path, field: &str, kind: IndexKind) -> Result<Option<
     let reader = SerializedFileReader::new(meta_file)
         .with_context(|| format!("reading parquet metadata for {}", path.display()))?;
     let descriptors = read_index_descriptors(reader.metadata().file_metadata())?;
-    let Some(descriptor) = descriptors.iter().find(|d| d.field == field && d.kind == kind) else {
+    let Some(descriptor) = descriptors
+        .iter()
+        .find(|d| d.field == field && d.kind == kind)
+    else {
         return Ok(None);
     };
 
@@ -342,10 +357,10 @@ fn open_text_index_blob(blob: &[u8]) -> Result<Index> {
         .len()
         .checked_sub(8)
         .context("embedded full-text index blob is too short to contain a manifest trailer")?;
-    let manifest_offset =
-        u64::from_le_bytes(blob[trailer_start..].try_into().unwrap()) as usize;
-    let manifest: Vec<TantivyFileEntry> = serde_json::from_slice(&blob[manifest_offset..trailer_start])
-        .context("parsing embedded full-text index manifest")?;
+    let manifest_offset = u64::from_le_bytes(blob[trailer_start..].try_into().unwrap()) as usize;
+    let manifest: Vec<TantivyFileEntry> =
+        serde_json::from_slice(&blob[manifest_offset..trailer_start])
+            .context("parsing embedded full-text index manifest")?;
 
     let ram_directory = RamDirectory::create();
     for entry in &manifest {
@@ -353,7 +368,12 @@ fn open_text_index_blob(blob: &[u8]) -> Result<Index> {
         let end = start + entry.length as usize;
         ram_directory
             .atomic_write(Path::new(&entry.name), &blob[start..end])
-            .with_context(|| format!("writing tantivy index file {} into RAM directory", entry.name))?;
+            .with_context(|| {
+                format!(
+                    "writing tantivy index file {} into RAM directory",
+                    entry.name
+                )
+            })?;
     }
     Index::open(ram_directory).context("opening embedded tantivy index")
 }
@@ -370,10 +390,16 @@ pub fn search_text_index(path: &Path, field: &str, term: &str) -> Result<Option<
     };
     let index = open_text_index_blob(&blob)?;
     let schema = index.schema();
-    let row_id_field = schema.get_field("row_id").context("embedded full-text index missing 'row_id' field")?;
-    let text_field = schema.get_field("text").context("embedded full-text index missing 'text' field")?;
+    let row_id_field = schema
+        .get_field("row_id")
+        .context("embedded full-text index missing 'row_id' field")?;
+    let text_field = schema
+        .get_field("text")
+        .context("embedded full-text index missing 'text' field")?;
 
-    let reader = index.reader().context("opening embedded full-text index reader")?;
+    let reader = index
+        .reader()
+        .context("opening embedded full-text index reader")?;
     let searcher = reader.searcher();
     let query = QueryParser::for_index(&index, vec![text_field])
         .parse_query(term)
@@ -384,7 +410,9 @@ pub fn search_text_index(path: &Path, field: &str, term: &str) -> Result<Option<
 
     let mut row_ids = BTreeSet::new();
     for doc_address in doc_addresses {
-        let doc: TantivyDocument = searcher.doc(doc_address).context("fetching matched document")?;
+        let doc: TantivyDocument = searcher
+            .doc(doc_address)
+            .context("fetching matched document")?;
         if let Some(row_id) = doc.get_first(row_id_field).and_then(|v| v.as_u64()) {
             row_ids.insert(row_id);
         }

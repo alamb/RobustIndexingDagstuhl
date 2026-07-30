@@ -23,9 +23,9 @@ use datafusion::logical_expr::{ExplainFormat, ScalarUDF};
 use datafusion::prelude::SessionContext;
 use datafusion_variant::{
     CastToVariantUdf, IsVariantNullUdf, JsonToVariantUdf, VariantContainsUdf, VariantGetFieldUdf,
-    VariantGetUdf, VariantListConstruct, VariantListDelete, VariantListInsert,
-    VariantNormalizeUdf, VariantObjectConstruct, VariantObjectDelete, VariantObjectInsert,
-    VariantObjectKeys, VariantPretty, VariantToJsonUdf,
+    VariantGetUdf, VariantListConstruct, VariantListDelete, VariantListInsert, VariantNormalizeUdf,
+    VariantObjectConstruct, VariantObjectDelete, VariantObjectInsert, VariantObjectKeys,
+    VariantPretty, VariantToJsonUdf,
 };
 
 use crate::catalog::DynamicObjectStoreCatalog;
@@ -36,7 +36,7 @@ use crate::object_storage::instrumented::{
     InstrumentedObjectStoreMode, InstrumentedObjectStoreRegistry,
 };
 use crate::{
-    DATAFUSION_CLI_VERSION, exec,
+    exec,
     pool_type::PoolType,
     print_format::PrintFormat,
     print_options::{MaxRows, PrintOptions},
@@ -196,16 +196,15 @@ pub async fn run(args: ReplArgs) -> Result<()> {
     }
 
     let instrumented_registry = Arc::new(
-        InstrumentedObjectStoreRegistry::new()
-            .with_profile_mode(args.object_store_profiling),
+        InstrumentedObjectStoreRegistry::new().with_profile_mode(args.object_store_profiling),
     );
     rt_builder = rt_builder.with_object_store_registry(instrumented_registry.clone());
 
     let runtime_env = rt_builder.build_arc()?;
 
     // enable dynamic file query
-    let mut ctx = SessionContext::new_with_config_rt(session_config, runtime_env)
-        .enable_url_table();
+    let mut ctx =
+        SessionContext::new_with_config_rt(session_config, runtime_env).enable_url_table();
     ctx.refresh_catalogs().await?;
     // install dynamic catalog provider that can register required object stores
     ctx.register_catalog_list(Arc::new(DynamicObjectStoreCatalog::new(
@@ -344,8 +343,7 @@ fn get_session_config(args: &ReplArgs) -> Result<SessionConfig> {
         config_options.execution.parquet.skip_metadata = false;
     }
 
-    let session_config =
-        SessionConfig::from(config_options).with_information_schema(true);
+    let session_config = SessionConfig::from(config_options).with_information_schema(true);
     Ok(session_config)
 }
 
@@ -402,20 +400,19 @@ impl ByteUnit {
 }
 
 fn parse_size_string(size: &str, label: &str) -> std::result::Result<usize, String> {
-    static BYTE_SUFFIXES: LazyLock<HashMap<&'static str, ByteUnit>> =
-        LazyLock::new(|| {
-            let mut m = HashMap::new();
-            m.insert("b", ByteUnit::Byte);
-            m.insert("k", ByteUnit::KiB);
-            m.insert("kb", ByteUnit::KiB);
-            m.insert("m", ByteUnit::MiB);
-            m.insert("mb", ByteUnit::MiB);
-            m.insert("g", ByteUnit::GiB);
-            m.insert("gb", ByteUnit::GiB);
-            m.insert("t", ByteUnit::TiB);
-            m.insert("tb", ByteUnit::TiB);
-            m
-        });
+    static BYTE_SUFFIXES: LazyLock<HashMap<&'static str, ByteUnit>> = LazyLock::new(|| {
+        let mut m = HashMap::new();
+        m.insert("b", ByteUnit::Byte);
+        m.insert("k", ByteUnit::KiB);
+        m.insert("kb", ByteUnit::KiB);
+        m.insert("m", ByteUnit::MiB);
+        m.insert("mb", ByteUnit::MiB);
+        m.insert("g", ByteUnit::GiB);
+        m.insert("gb", ByteUnit::GiB);
+        m.insert("t", ByteUnit::TiB);
+        m.insert("tb", ByteUnit::TiB);
+        m
+    });
 
     static SUFFIX_REGEX: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"^(-?[0-9]+)([a-z]+)?$").unwrap());
@@ -721,8 +718,7 @@ mod tests {
 
         let rt = RuntimeEnvBuilder::new()
             .with_cache_manager(
-                CacheManagerConfig::default()
-                    .with_list_files_cache(Some(list_files_cache)),
+                CacheManagerConfig::default().with_list_files_cache(Some(list_files_cache)),
             )
             .build_arc()
             .unwrap();
@@ -750,9 +746,15 @@ mod tests {
         .collect()
         .await?;
 
-        ctx.sql("COPY (SELECT * FROM src_table) TO 'mem://test_table/0.parquet' STORED AS PARQUET").await?.collect().await?;
+        ctx.sql("COPY (SELECT * FROM src_table) TO 'mem://test_table/0.parquet' STORED AS PARQUET")
+            .await?
+            .collect()
+            .await?;
 
-        ctx.sql("COPY (SELECT * FROM src_table) TO 'mem://test_table/1.parquet' STORED AS PARQUET").await?.collect().await?;
+        ctx.sql("COPY (SELECT * FROM src_table) TO 'mem://test_table/1.parquet' STORED AS PARQUET")
+            .await?
+            .collect()
+            .await?;
 
         ctx.sql(
             "CREATE EXTERNAL TABLE test_table
@@ -787,12 +789,7 @@ mod tests {
                 "filename",
                 split_part(col(r#""metadata.file_path""#), lit("/"), lit(-1)),
             )?
-            .select_columns(&[
-                "metadata_size_bytes",
-                "filename",
-                "file_size_bytes",
-                "etag",
-            ])?
+            .select_columns(&["metadata_size_bytes", "filename", "file_size_bytes", "etag"])?
             .sort(vec![col("filename").sort(true, false)])?;
         let rbs = df.collect().await?;
         assert_snapshot!(batches_to_string(&rbs),@r"

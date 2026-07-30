@@ -328,9 +328,7 @@ impl TableFunctionImpl for ParquetMetadataFunc {
             Some(Expr::Literal(ScalarValue::Utf8(Some(s)), _)) => s, // single quote: parquet_metadata('x.parquet')
             Some(Expr::Column(Column { name, .. })) => name, // double quote: parquet_metadata("x.parquet")
             _ => {
-                return plan_err!(
-                    "parquet_metadata requires string argument as its input"
-                );
+                return plan_err!("parquet_metadata requires string argument as its input");
             }
         };
 
@@ -403,13 +401,11 @@ impl TableFunctionImpl for ParquetMetadataFunc {
                 let converted_type = column.column_descr().converted_type();
 
                 if let Some(s) = column.statistics() {
-                    let (min_val, max_val) =
-                        convert_parquet_statistics(s, converted_type);
+                    let (min_val, max_val) = convert_parquet_statistics(s, converted_type);
                     stats_min_arr.push(min_val.clone());
                     stats_max_arr.push(max_val.clone());
                     stats_null_count_arr.push(s.null_count_opt().map(|c| c as i64));
-                    stats_distinct_count_arr
-                        .push(s.distinct_count_opt().map(|c| c as i64));
+                    stats_distinct_count_arr.push(s.distinct_count_opt().map(|c| c as i64));
                     stats_min_value_arr.push(min_val);
                     stats_max_value_arr.push(max_val);
                 } else {
@@ -545,8 +541,7 @@ impl TableFunctionImpl for MetadataCacheFunc {
 
         for (path, entry) in cached_entries {
             path_arr.push(path.to_string());
-            file_modified_arr
-                .push(Some(entry.object_meta.last_modified.timestamp_millis()));
+            file_modified_arr.push(Some(entry.object_meta.last_modified.timestamp_millis()));
             file_size_bytes_arr.push(entry.object_meta.size);
             e_tag_arr.push(entry.object_meta.e_tag);
             version_arr.push(entry.object_meta.version);
@@ -660,14 +655,11 @@ impl TableFunctionImpl for StatisticsCacheFunc {
         let mut table_size_bytes_arr = vec![];
         let mut statistics_size_bytes_arr = vec![];
 
-        if let Some(file_statistics_cache) = self.cache_manager.get_file_statistic_cache()
-        {
+        if let Some(file_statistics_cache) = self.cache_manager.get_file_statistic_cache() {
             for (path, entry) in file_statistics_cache.list_entries() {
                 path_arr.push(path.path.to_string());
-                table_arr
-                    .push(path.table.map_or_else(|| "".to_string(), |t| t.to_string()));
-                file_modified_arr
-                    .push(Some(entry.object_meta.last_modified.timestamp_millis()));
+                table_arr.push(path.table.map_or_else(|| "".to_string(), |t| t.to_string()));
+                file_modified_arr.push(Some(entry.object_meta.last_modified.timestamp_millis()));
                 file_size_bytes_arr.push(entry.object_meta.size);
                 e_tag_arr.push(entry.object_meta.e_tag);
                 version_arr.push(entry.object_meta.version);
@@ -780,8 +772,7 @@ impl TableFunctionImpl for ListFilesCacheFunc {
             Field::new("version", DataType::Utf8, true),
         ]);
 
-        let metadata_field =
-            Field::new("metadata", DataType::Struct(nested_fields.clone()), true);
+        let metadata_field = Field::new("metadata", DataType::Struct(nested_fields.clone()), true);
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("table", DataType::Utf8, true),

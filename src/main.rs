@@ -6,7 +6,10 @@ mod query;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "rid", about = "Robust Indexes for Cloud Data of Evolving Structure -- demo CLI")]
+#[command(
+    name = "rid",
+    about = "Robust Indexes for Cloud Data of Evolving Structure -- demo CLI"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

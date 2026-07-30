@@ -93,9 +93,7 @@ async fn get_s3_object_store_builder_inner(
     let bucket_name = get_bucket_name(url)?;
     let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket_name);
 
-    if let (Some(access_key_id), Some(secret_access_key)) =
-        (access_key_id, secret_access_key)
-    {
+    if let (Some(access_key_id), Some(secret_access_key)) = (access_key_id, secret_access_key) {
         debug!("Using explicitly provided S3 access_key_id and secret_access_key");
         builder = builder
             .with_access_key_id(access_key_id)
@@ -205,9 +203,8 @@ impl CredentialsFromConfig {
                     String::new()
                 };
 
-                let message = format!(
-                    "Error getting credentials from provider: {e}{source_message}",
-                );
+                let message =
+                    format!("Error getting credentials from provider: {e}{source_message}",);
 
                 return Err(DataFusionError::ObjectStore(Box::new(Generic {
                     store: "S3",
@@ -232,14 +229,14 @@ impl CredentialProvider for S3CredentialProvider {
     type Credential = AwsCredential;
 
     async fn get_credential(&self) -> object_store::Result<Arc<Self::Credential>> {
-        let creds =
-            self.credentials
-                .provide_credentials()
-                .await
-                .map_err(|e| Generic {
-                    store: "S3",
-                    source: Box::new(e),
-                })?;
+        let creds = self
+            .credentials
+            .provide_credentials()
+            .await
+            .map_err(|e| Generic {
+                store: "S3",
+                source: Box::new(e),
+            })?;
         Ok(Arc::new(AwsCredential {
             key_id: creds.access_key_id().to_string(),
             secret_key: creds.secret_access_key().to_string(),
@@ -388,12 +385,7 @@ impl ExtensionOptions for AwsOptions {
         struct Visitor(Vec<ConfigEntry>);
 
         impl Visit for Visitor {
-            fn some<V: Display>(
-                &mut self,
-                key: &str,
-                value: V,
-                description: &'static str,
-            ) {
+            fn some<V: Display>(&mut self, key: &str, value: V, description: &'static str) {
                 self.0.push(ConfigEntry {
                     key: key.to_string(),
                     value: Some(value.to_string()),
@@ -473,12 +465,7 @@ impl ExtensionOptions for GcpOptions {
         struct Visitor(Vec<ConfigEntry>);
 
         impl Visit for Visitor {
-            fn some<V: Display>(
-                &mut self,
-                key: &str,
-                value: V,
-                description: &'static str,
-            ) {
+            fn some<V: Display>(&mut self, key: &str, value: V, description: &'static str) {
                 self.0.push(ConfigEntry {
                     key: key.to_string(),
                     value: Some(value.to_string()),
@@ -500,11 +487,8 @@ impl ExtensionOptions for GcpOptions {
             .visit(&mut v, "service_account_path", "");
         self.service_account_key
             .visit(&mut v, "service_account_key", "");
-        self.application_credentials_path.visit(
-            &mut v,
-            "application_credentials_path",
-            "",
-        );
+        self.application_credentials_path
+            .visit(&mut v, "application_credentials_path", "");
         v.0
     }
 }
@@ -523,37 +507,28 @@ pub(crate) async fn get_object_store(
     let store: Arc<dyn ObjectStore> = match scheme {
         "s3" => {
             let Some(options) = table_options.extensions.get::<AwsOptions>() else {
-                return exec_err!(
-                    "Given table options incompatible with the 's3' scheme"
-                );
+                return exec_err!("Given table options incompatible with the 's3' scheme");
             };
-            let builder =
-                get_s3_object_store_builder(url, options, resolve_region).await?;
+            let builder = get_s3_object_store_builder(url, options, resolve_region).await?;
             Arc::new(builder.build()?)
         }
         "oss" => {
             let Some(options) = table_options.extensions.get::<AwsOptions>() else {
-                return exec_err!(
-                    "Given table options incompatible with the 'oss' scheme"
-                );
+                return exec_err!("Given table options incompatible with the 'oss' scheme");
             };
             let builder = get_oss_object_store_builder(url, options)?;
             Arc::new(builder.build()?)
         }
         "cos" => {
             let Some(options) = table_options.extensions.get::<AwsOptions>() else {
-                return exec_err!(
-                    "Given table options incompatible with the 'cos' scheme"
-                );
+                return exec_err!("Given table options incompatible with the 'cos' scheme");
             };
             let builder = get_cos_object_store_builder(url, options)?;
             Arc::new(builder.build()?)
         }
         "gs" | "gcs" => {
             let Some(options) = table_options.extensions.get::<GcpOptions>() else {
-                return exec_err!(
-                    "Given table options incompatible with the 'gs'/'gcs' scheme"
-                );
+                return exec_err!("Given table options incompatible with the 'gs'/'gcs' scheme");
             };
             let builder = get_gcs_object_store_builder(url, options)?;
             Arc::new(builder.build()?)
@@ -570,9 +545,7 @@ pub(crate) async fn get_object_store(
                 .runtime_env()
                 .object_store_registry
                 .get_store(url)
-                .map_err(|_| {
-                    exec_datafusion_err!("Unsupported object store scheme: {}", scheme)
-                })?
+                .map_err(|_| exec_datafusion_err!("Unsupported object store scheme: {}", scheme))?
         }
     };
     Ok(store)
@@ -610,22 +583,19 @@ mod tests {
         // No options
         let table_url = ListingTableUrl::parse(location)?;
         let scheme = table_url.scheme();
-        let sql =
-            format!("CREATE EXTERNAL TABLE test STORED AS PARQUET LOCATION '{location}'");
+        let sql = format!("CREATE EXTERNAL TABLE test STORED AS PARQUET LOCATION '{location}'");
 
         let ctx = SessionContext::new();
         ctx.register_table_options_extension_from_scheme(scheme);
         let table_options = get_table_options(&ctx, &sql).await;
         let aws_options = table_options.extensions.get::<AwsOptions>().unwrap();
-        let builder =
-            get_s3_object_store_builder(table_url.as_ref(), aws_options, false).await?;
+        let builder = get_s3_object_store_builder(table_url.as_ref(), aws_options, false).await?;
 
         // If the environment variables are set (as they are in CI) use them
         let expected_access_key_id = std::env::var("AWS_ACCESS_KEY_ID").ok();
         let expected_secret_access_key = std::env::var("AWS_SECRET_ACCESS_KEY").ok();
-        let expected_region = Some(
-            std::env::var("AWS_REGION").unwrap_or_else(|_| "eu-central-1".to_string()),
-        );
+        let expected_region =
+            Some(std::env::var("AWS_REGION").unwrap_or_else(|_| "eu-central-1".to_string()));
         let expected_endpoint = std::env::var("AWS_ENDPOINT").ok();
 
         // get the actual configuration information, then assert_eq!
@@ -686,8 +656,7 @@ mod tests {
         ctx.register_table_options_extension_from_scheme(scheme);
         let table_options = get_table_options(&ctx, &sql).await;
         let aws_options = table_options.extensions.get::<AwsOptions>().unwrap();
-        let builder =
-            get_s3_object_store_builder(table_url.as_ref(), aws_options, false).await?;
+        let builder = get_s3_object_store_builder(table_url.as_ref(), aws_options, false).await?;
         // get the actual configuration information, then assert_eq!
         let config = [
             (AmazonS3ConfigKey::AccessKeyId, access_key_id),
@@ -776,8 +745,7 @@ mod tests {
             ..Default::default()
         };
 
-        let builder =
-            get_s3_object_store_builder(table_url.as_ref(), &aws_options, false).await?;
+        let builder = get_s3_object_store_builder(table_url.as_ref(), &aws_options, false).await?;
 
         // Verify that the region was auto-detected in test environment
         assert!(
@@ -790,8 +758,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn s3_object_store_builder_overrides_region_when_resolve_region_enabled()
-    -> Result<()> {
+    async fn s3_object_store_builder_overrides_region_when_resolve_region_enabled() -> Result<()> {
         if let Err(DataFusionError::Execution(e)) = check_aws_envs().await {
             // Skip test if AWS envs are not set
             eprintln!("{e}");
@@ -808,8 +775,7 @@ mod tests {
             ..Default::default()
         };
 
-        let builder =
-            get_s3_object_store_builder(table_url.as_ref(), &aws_options, true).await?;
+        let builder = get_s3_object_store_builder(table_url.as_ref(), &aws_options, true).await?;
 
         // Verify that the region was overridden by auto-detection
         assert_eq!(
@@ -855,7 +821,8 @@ mod tests {
     #[tokio::test]
     async fn gcs_object_store_builder() -> Result<()> {
         let service_account_path = "fake_service_account_path";
-        let service_account_key = "{\"private_key\": \"fake_private_key.pem\",\"client_email\":\"fake_client_email\"}";
+        let service_account_key =
+            "{\"private_key\": \"fake_private_key.pem\",\"client_email\":\"fake_client_email\"}";
         let application_credentials_path = "fake_application_credentials_path";
         let location = "gcs://bucket/path/file.parquet";
 
@@ -911,9 +878,8 @@ mod tests {
             "AWS_ALLOW_HTTP",
         ];
         for aws_env in aws_envs {
-            std::env::var(aws_env).map_err(|_| {
-                exec_datafusion_err!("aws envs not set, skipping s3 tests")
-            })?;
+            std::env::var(aws_env)
+                .map_err(|_| exec_datafusion_err!("aws envs not set, skipping s3 tests"))?;
         }
         Ok(())
     }

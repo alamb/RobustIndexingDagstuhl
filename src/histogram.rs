@@ -100,7 +100,13 @@ pub fn run(args: HistogramArgs) -> Result<()> {
         }
     }
 
-    print_field_table(total_records, parse_errors, &stats, args.min_occurrences, args.top);
+    print_field_table(
+        total_records,
+        parse_errors,
+        &stats,
+        args.min_occurrences,
+        args.top,
+    );
     print_distribution(&stats, total_records);
     print_type_diversity(&stats);
     Ok(())
@@ -119,13 +125,17 @@ fn walk(value: &Value, path: &str, out: &mut HashMap<String, HashSet<&'static st
                 } else {
                     format!("{path}.{key}")
                 };
-                out.entry(child_path.clone()).or_default().insert(type_name(child_value));
+                out.entry(child_path.clone())
+                    .or_default()
+                    .insert(type_name(child_value));
                 walk(child_value, &child_path, out);
             }
         }
         Value::Array(elements) => {
             for element in elements {
-                out.entry(path.to_string()).or_default().insert(type_name(element));
+                out.entry(path.to_string())
+                    .or_default()
+                    .insert(type_name(element));
                 walk(element, path, out);
             }
         }
@@ -163,7 +173,9 @@ fn print_field_table(
         .filter(|(_, s)| s.occurrences >= min_occurrences)
         .collect();
     rows.sort_by(|(path_a, a), (path_b, b)| {
-        b.occurrences.cmp(&a.occurrences).then_with(|| path_a.cmp(path_b))
+        b.occurrences
+            .cmp(&a.occurrences)
+            .then_with(|| path_a.cmp(path_b))
     });
     if let Some(top) = top {
         rows.truncate(top);
@@ -175,7 +187,12 @@ fn print_field_table(
         .copied()
         .collect();
 
-    let field_width = rows.iter().map(|(path, _)| path.len()).max().unwrap_or(5).max(5);
+    let field_width = rows
+        .iter()
+        .map(|(path, _)| path.len())
+        .max()
+        .unwrap_or(5)
+        .max(5);
 
     print!("{:<field_width$}  {:>11}", "Field", "Occurrences");
     for ty in &active_columns {
@@ -232,7 +249,14 @@ fn print_distribution(stats: &HashMap<String, PathStats>, total_records: u64) {
     let max_bucket_count = bucket_counts.iter().copied().max().unwrap_or(0);
 
     let label_width = (0..num_buckets)
-        .map(|i| format!("{}-{}%", DISTRIBUTION_EDGES[i].1, DISTRIBUTION_EDGES[i + 1].1).len())
+        .map(|i| {
+            format!(
+                "{}-{}%",
+                DISTRIBUTION_EDGES[i].1,
+                DISTRIBUTION_EDGES[i + 1].1
+            )
+            .len()
+        })
         .max()
         .unwrap_or(0);
 
@@ -240,11 +264,16 @@ fn print_distribution(stats: &HashMap<String, PathStats>, total_records: u64) {
     println!("Field-frequency distribution ({} fields):", stats.len());
     println!();
     for (i, count) in bucket_counts.iter().enumerate() {
-        let label = format!("{}-{}%", DISTRIBUTION_EDGES[i].1, DISTRIBUTION_EDGES[i + 1].1);
+        let label = format!(
+            "{}-{}%",
+            DISTRIBUTION_EDGES[i].1,
+            DISTRIBUTION_EDGES[i + 1].1
+        );
         let filled = if max_bucket_count == 0 {
             0
         } else {
-            (*count as f64 / max_bucket_count as f64 * DISTRIBUTION_BAR_WIDTH as f64).round() as usize
+            (*count as f64 / max_bucket_count as f64 * DISTRIBUTION_BAR_WIDTH as f64).round()
+                as usize
         };
         let bar = "#".repeat(filled);
         println!("{label:>label_width$}  {bar:<DISTRIBUTION_BAR_WIDTH$}  {count}");
@@ -271,7 +300,10 @@ fn print_type_diversity(stats: &HashMap<String, PathStats>) {
     let max_bucket_count = bucket_counts.iter().copied().max().unwrap_or(0);
 
     println!();
-    println!("Field type-diversity distribution ({} fields):", stats.len());
+    println!(
+        "Field type-diversity distribution ({} fields):",
+        stats.len()
+    );
     println!();
     for (i, count) in bucket_counts.iter().enumerate() {
         let label = if i + 1 == MAX_TYPE_DIVERSITY_BUCKET {
@@ -282,7 +314,8 @@ fn print_type_diversity(stats: &HashMap<String, PathStats>) {
         let filled = if max_bucket_count == 0 {
             0
         } else {
-            (*count as f64 / max_bucket_count as f64 * DISTRIBUTION_BAR_WIDTH as f64).round() as usize
+            (*count as f64 / max_bucket_count as f64 * DISTRIBUTION_BAR_WIDTH as f64).round()
+                as usize
         };
         let bar = "#".repeat(filled);
         println!("{label:>9}  {bar:<DISTRIBUTION_BAR_WIDTH$}  {count}");

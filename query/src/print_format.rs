@@ -194,8 +194,7 @@ fn format_batches_with_maxrows<W: std::io::Write>(
                 }
             }
 
-            let formatted =
-                pretty_format_batches_with_options(&filtered_batches, &options)?;
+            let formatted = pretty_format_batches_with_options(&filtered_batches, &options)?;
             if over_limit {
                 let mut formatted_str = format!("{formatted}");
                 formatted_str = keep_only_maxrows(&formatted_str, maxrows);
@@ -227,8 +226,7 @@ impl PrintFormat {
         let (schema, batches) = render_variant_columns_as_json(schema, batches)?;
 
         // filter out any empty batches
-        let batches: Vec<_> =
-            batches.into_iter().filter(|b| b.num_rows() > 0).collect();
+        let batches: Vec<_> = batches.into_iter().filter(|b| b.num_rows() > 0).collect();
         if batches.is_empty() {
             return self.print_empty(writer, schema, format_options);
         }

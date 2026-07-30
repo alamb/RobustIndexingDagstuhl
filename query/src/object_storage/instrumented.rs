@@ -38,9 +38,9 @@ use datafusion::{
 use futures::stream::{BoxStream, Stream};
 use futures::{StreamExt, TryStreamExt};
 use object_store::{
-    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
-    PutResult, Result, path::Path,
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
+    path::Path,
 };
 use parking_lot::{Mutex, RwLock};
 use url::Url;
@@ -166,8 +166,7 @@ impl InstrumentedObjectStore {
     }
 
     fn enabled(&self) -> bool {
-        self.instrument_mode.load(Ordering::Relaxed)
-            != InstrumentedObjectStoreMode::Disabled as u8
+        self.instrument_mode.load(Ordering::Relaxed) != InstrumentedObjectStoreMode::Disabled as u8
     }
 
     async fn instrumented_put_opts(
@@ -279,10 +278,7 @@ impl InstrumentedObjectStore {
             .boxed()
     }
 
-    fn instrumented_list(
-        &self,
-        prefix: Option<&Path>,
-    ) -> BoxStream<'static, Result<ObjectMeta>> {
+    fn instrumented_list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         let timestamp = Utc::now();
         let inner_stream = self.inner.list(prefix);
 
@@ -300,10 +296,7 @@ impl InstrumentedObjectStore {
         Box::pin(TimeToFirstItemStream::new(inner_stream, duration_nanos))
     }
 
-    async fn instrumented_list_with_delimiter(
-        &self,
-        prefix: Option<&Path>,
-    ) -> Result<ListResult> {
+    async fn instrumented_list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
         let timestamp = Utc::now();
         let start = Instant::now();
         let ret = self.inner.list_with_delimiter(prefix).await?;
@@ -341,11 +334,7 @@ impl InstrumentedObjectStore {
         Ok(())
     }
 
-    async fn instrumented_copy_if_not_exists(
-        &self,
-        from: &Path,
-        to: &Path,
-    ) -> Result<()> {
+    async fn instrumented_copy_if_not_exists(&self, from: &Path, to: &Path) -> Result<()> {
         let timestamp = Utc::now();
         let start = Instant::now();
         self.inner.copy_if_not_exists(from, to).await?;
@@ -367,8 +356,7 @@ impl InstrumentedObjectStore {
 
 impl fmt::Display for InstrumentedObjectStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mode: InstrumentedObjectStoreMode =
-            self.instrument_mode.load(Ordering::Relaxed).into();
+        let mode: InstrumentedObjectStoreMode = self.instrument_mode.load(Ordering::Relaxed).into();
         write!(
             f,
             "Instrumented Object Store: instrument_mode: {mode}, inner: {}",
@@ -439,20 +427,13 @@ impl ObjectStore for InstrumentedObjectStore {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: CopyOptions,
-    ) -> Result<()> {
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
         if self.enabled() {
             return match options.mode {
                 object_store::CopyMode::Create => {
                     self.instrumented_copy_if_not_exists(from, to).await
                 }
-                object_store::CopyMode::Overwrite => {
-                    self.instrumented_copy(from, to).await
-                }
+                object_store::CopyMode::Overwrite => self.instrumented_copy(from, to).await,
             };
         }
 
@@ -605,8 +586,7 @@ impl RequestSummaries {
         let mins: StringArray = self
             .stats_iter()
             .flat_map(|(duration_stats, size_stats)| {
-                let dur_min =
-                    duration_stats.map(|d| format!("{:.6}s", d.min.as_secs_f32()));
+                let dur_min = duration_stats.map(|d| format!("{:.6}s", d.min.as_secs_f32()));
                 let size_min = size_stats.map(|s| format!("{} B", s.min));
                 [dur_min, size_min]
             })
@@ -614,8 +594,7 @@ impl RequestSummaries {
         let maxs: StringArray = self
             .stats_iter()
             .flat_map(|(duration_stats, size_stats)| {
-                let dur_max =
-                    duration_stats.map(|d| format!("{:.6}s", d.max.as_secs_f32()));
+                let dur_max = duration_stats.map(|d| format!("{:.6}s", d.max.as_secs_f32()));
                 let size_max = size_stats.map(|s| format!("{} B", s.max));
                 [dur_max, size_max]
             })
@@ -647,8 +626,7 @@ impl RequestSummaries {
                 // the query itself, can be confusing without additional
                 // explanation (e.g. that the sum is of individual requests,
                 // which may be concurrent).
-                let dur_sum =
-                    duration_stats.map(|d| format!("{:.6}s", d.sum.as_secs_f32()));
+                let dur_sum = duration_stats.map(|d| format!("{:.6}s", d.sum.as_secs_f32()));
                 let size_sum = size_stats.map(|s| format!("{} B", s.sum));
                 [dur_sum, size_sum]
             })
@@ -810,16 +788,12 @@ impl ObjectStoreRegistry for InstrumentedObjectStoreRegistry {
         store: Arc<dyn ObjectStore>,
     ) -> Option<Arc<dyn ObjectStore>> {
         let mode = self.instrument_mode.load(Ordering::Relaxed);
-        let instrumented =
-            Arc::new(InstrumentedObjectStore::new(store, AtomicU8::new(mode)));
+        let instrumented = Arc::new(InstrumentedObjectStore::new(store, AtomicU8::new(mode)));
         self.stores.write().push(Arc::clone(&instrumented));
         self.inner.register_store(url, instrumented)
     }
 
-    fn deregister_store(
-        &self,
-        url: &Url,
-    ) -> datafusion::common::Result<Arc<dyn ObjectStore>> {
+    fn deregister_store(&self, url: &Url) -> datafusion::common::Result<Arc<dyn ObjectStore>> {
         self.inner.deregister_store(url)
     }
 
@@ -1215,9 +1189,7 @@ mod tests {
             op: Operation::Get,
             path: Path::from("test"),
             timestamp: chrono::DateTime::from_timestamp(0, 0).unwrap(),
-            duration_nanos: Arc::new(AtomicU64::new(
-                Duration::new(5, 0).as_nanos() as u64
-            )),
+            duration_nanos: Arc::new(AtomicU64::new(Duration::new(5, 0).as_nanos() as u64)),
             size: Some(10),
             range: Some((..10).into()),
             extra_display: Some(String::from("extra info")),
@@ -1244,9 +1216,7 @@ mod tests {
             op: Operation::Get,
             path: Path::from("test1"),
             timestamp: chrono::DateTime::from_timestamp(0, 0).unwrap(),
-            duration_nanos: Arc::new(AtomicU64::new(
-                Duration::from_secs(5).as_nanos() as u64
-            )),
+            duration_nanos: Arc::new(AtomicU64::new(Duration::from_secs(5).as_nanos() as u64)),
             size: Some(100),
             range: None,
             extra_display: None,
@@ -1266,9 +1236,7 @@ mod tests {
             op: Operation::Get,
             path: Path::from("test2"),
             timestamp: chrono::DateTime::from_timestamp(1, 0).unwrap(),
-            duration_nanos: Arc::new(AtomicU64::new(
-                Duration::from_secs(8).as_nanos() as u64
-            )),
+            duration_nanos: Arc::new(AtomicU64::new(Duration::from_secs(8).as_nanos() as u64)),
             size: Some(150),
             range: None,
             extra_display: None,
@@ -1277,9 +1245,7 @@ mod tests {
             op: Operation::Get,
             path: Path::from("test3"),
             timestamp: chrono::DateTime::from_timestamp(2, 0).unwrap(),
-            duration_nanos: Arc::new(AtomicU64::new(
-                Duration::from_secs(2).as_nanos() as u64
-            )),
+            duration_nanos: Arc::new(AtomicU64::new(Duration::from_secs(2).as_nanos() as u64)),
             size: Some(50),
             range: None,
             extra_display: None,
@@ -1298,9 +1264,7 @@ mod tests {
             op: Operation::Put,
             path: Path::from("test4"),
             timestamp: chrono::DateTime::from_timestamp(3, 0).unwrap(),
-            duration_nanos: Arc::new(AtomicU64::new(
-                Duration::from_millis(200).as_nanos() as u64,
-            )),
+            duration_nanos: Arc::new(AtomicU64::new(Duration::from_millis(200).as_nanos() as u64)),
             size: Some(75),
             range: None,
             extra_display: None,
@@ -1325,9 +1289,7 @@ mod tests {
             op: Operation::Get,
             path: Path::from("test1"),
             timestamp: chrono::DateTime::from_timestamp(0, 0).unwrap(),
-            duration_nanos: Arc::new(AtomicU64::new(
-                Duration::from_secs(3).as_nanos() as u64
-            )),
+            duration_nanos: Arc::new(AtomicU64::new(Duration::from_secs(3).as_nanos() as u64)),
             size: None,
             range: None,
             extra_display: None,

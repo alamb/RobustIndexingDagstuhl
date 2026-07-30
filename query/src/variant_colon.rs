@@ -10,8 +10,8 @@
 //! <https://docs.databricks.com/gcp/en/semi-structured/variant#sql-shorthand-for-variant_get>
 
 use datafusion::common::{DFSchema, Result};
-use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
 use datafusion::logical_expr::ScalarUDF;
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
 use datafusion_variant::{VariantGetUdf, VariantNormalizeUdf};
 use sqlparser::ast::BinaryOperator;
 

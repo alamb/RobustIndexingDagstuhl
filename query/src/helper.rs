@@ -137,8 +137,7 @@ impl Hinter for CliHelper {
         if !line.is_empty() {
             self.show_hint.set(false);
         }
-        (self.show_hint.get() && line.trim().is_empty())
-            .then(|| DEFAULT_HINT_SUGGESTION.to_owned())
+        (self.show_hint.get() && line.trim().is_empty()).then(|| DEFAULT_HINT_SUGGESTION.to_owned())
     }
 }
 
@@ -147,9 +146,8 @@ impl Hinter for CliHelper {
 fn is_open_quote_for_location(line: &str, pos: usize) -> bool {
     let mut sql = line[..pos].to_string();
     sql.push('\'');
-    DFParser::parse_sql(&sql).is_ok_and(|stmts| {
-        matches!(stmts.back(), Some(Statement::CreateExternalTable(_)))
-    })
+    DFParser::parse_sql(&sql)
+        .is_ok_and(|stmts| matches!(stmts.back(), Some(Statement::CreateExternalTable(_))))
 }
 
 impl Completer for CliHelper {
@@ -293,9 +291,7 @@ mod tests {
         assert!(matches!(result, ValidationResult::Valid(None)));
 
         let result = readline_direct(
-            Cursor::new(
-                r"select '\', '\\', '\\\\\', 'dsdsds\\\\', '\t', '\0', '\n';".as_bytes(),
-            ),
+            Cursor::new(r"select '\', '\\', '\\\\\', 'dsdsds\\\\', '\t', '\0', '\n';".as_bytes()),
             &validator,
         )?;
         assert!(matches!(result, ValidationResult::Valid(None)));
@@ -308,16 +304,14 @@ mod tests {
         let mut validator = CliHelper::default();
 
         // should be invalid in generic dialect
-        let result =
-            readline_direct(Cursor::new(r"select 1 # 2;".as_bytes()), &validator)?;
+        let result = readline_direct(Cursor::new(r"select 1 # 2;".as_bytes()), &validator)?;
         assert!(
             matches!(result, ValidationResult::Invalid(Some(e)) if e.contains("Invalid statement"))
         );
 
         // valid in postgresql dialect
         validator.set_dialect(&Dialect::PostgreSQL);
-        let result =
-            readline_direct(Cursor::new(r"select 1 # 2;".as_bytes()), &validator)?;
+        let result = readline_direct(Cursor::new(r"select 1 # 2;".as_bytes()), &validator)?;
         assert!(matches!(result, ValidationResult::Valid(None)));
 
         Ok(())
