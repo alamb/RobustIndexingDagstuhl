@@ -4033,6 +4033,7 @@ dependencies = [
  "parquet-variant",
  "parquet-variant-compute",
  "query",
+ "rayon",
  "serde",
  "serde_json",
  "tantivy",

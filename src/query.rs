@@ -62,6 +62,7 @@ use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
 };
 use parquet::file::reader::{FileReader, SerializedFileReader};
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 
 use crate::index;
 use crate::ingest::get_shred_path;
@@ -163,7 +164,8 @@ pub fn run(args: QueryArgs) -> Result<()> {
         }
     }
 
-    if let Some(search) = parse_text_search(&sql, &args.table) {
+    let text_search = parse_text_search(&sql, &args.table);
+    if let Some(search) = &text_search {
         let start = Instant::now();
         match try_text_index_query(&files, &search.field, &search.term)? {
             Some(per_file) => {
@@ -223,6 +225,7 @@ pub fn run(args: QueryArgs) -> Result<()> {
         &sql,
         input_files,
         input_rows,
+        text_search.as_ref().map(|s| s.field.as_str()),
     ))
 }
 
@@ -321,16 +324,18 @@ fn parse_select_distinct(sql: &str, table: &str) -> Option<String> {
 
 /// Try to answer `SELECT DISTINCT <field> FROM <table>` purely from each
 /// input file's embedded distinct-values index, without opening any row
-/// group data. Returns `None` if any input file is missing the index for
-/// `field`, so the caller can fall back to a normal scan.
+/// group data. Each file is checked in parallel, since with many input files
+/// this is the dominant cost. Returns `None` if any input file is missing the
+/// index for `field`, so the caller can fall back to a normal scan.
 fn try_distinct_index_query(files: &[PathBuf], field: &str) -> Result<Option<Vec<String>>> {
-    let mut values: BTreeSet<String> = BTreeSet::new();
-    for file in files {
-        match index::read_distinct_values_index(file, field)? {
-            Some(file_values) => values.extend(file_values),
-            None => return Ok(None),
-        }
+    let per_file: Vec<Option<Vec<String>>> = files
+        .par_iter()
+        .map(|file| index::read_distinct_values_index(file, field))
+        .collect::<Result<_>>()?;
+    if per_file.iter().any(Option::is_none) {
+        return Ok(None);
     }
+    let values: BTreeSet<String> = per_file.into_iter().flatten().flatten().collect();
     Ok(Some(values.into_iter().collect()))
 }
 
@@ -398,21 +403,29 @@ fn parse_text_search(sql: &str, table: &str) -> Option<TextSearchQuery> {
 
 /// Try to answer a [`TextSearchQuery`] purely from each input file's
 /// embedded full-text index: for each file, the matching `row_id`s (empty if
-/// none). Returns `None` if any input file is missing the index for `field`,
-/// so the caller can fall back to a normal scan.
+/// none). This is the pruning step -- opening and searching every file's
+/// embedded tantivy index -- so files are searched in parallel rather than
+/// one at a time. Returns `None` if any input file is missing the index for
+/// `field`, so the caller can fall back to a normal scan.
 fn try_text_index_query(
     files: &[PathBuf],
     field: &str,
     term: &str,
 ) -> Result<Option<Vec<(PathBuf, BTreeSet<u64>)>>> {
-    let mut per_file = Vec::with_capacity(files.len());
-    for file in files {
-        match index::search_text_index(file, field, term)? {
-            Some(row_ids) => per_file.push((file.clone(), row_ids)),
-            None => return Ok(None),
-        }
+    let per_file: Vec<Option<BTreeSet<u64>>> = files
+        .par_iter()
+        .map(|file| index::search_text_index(file, field, term))
+        .collect::<Result<_>>()?;
+    if per_file.iter().any(Option::is_none) {
+        return Ok(None);
     }
-    Ok(Some(per_file))
+    Ok(Some(
+        files
+            .iter()
+            .cloned()
+            .zip(per_file.into_iter().flatten())
+            .collect(),
+    ))
 }
 
 /// Build a Parquet `RowSelection` covering just `row_ids` out of a file with
@@ -435,44 +448,88 @@ fn row_selection_from_ids(row_ids: &BTreeSet<u64>, num_rows: u64) -> RowSelectio
     RowSelection::from(selectors)
 }
 
+/// One file's contribution to [`run_text_search`]: its total matched row
+/// count (from actually decoding its row selection, not just `row_ids.len()`)
+/// and up to `preview_limit` of its matched rows, ready to print.
+struct FileSearchResult {
+    rows_matched: u64,
+    preview: Vec<RecordBatch>,
+}
+
+/// Read back just one file's matched rows via a Parquet row-selected read (no
+/// other row in the file is ever decoded), capturing up to `preview_limit` of
+/// them for display. Returns `None` if `row_ids` is empty (nothing to read).
+fn read_file_matches(
+    path: &Path,
+    row_ids: &BTreeSet<u64>,
+    preview_limit: usize,
+) -> Result<Option<FileSearchResult>> {
+    if row_ids.is_empty() {
+        return Ok(None);
+    }
+
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+        .with_context(|| format!("opening parquet reader for {}", path.display()))?;
+    let num_rows = builder.metadata().file_metadata().num_rows() as u64;
+    let reader = builder
+        .with_row_selection(row_selection_from_ids(row_ids, num_rows))
+        .build()
+        .with_context(|| format!("building row-selected reader for {}", path.display()))?;
+
+    let mut rows_matched = 0u64;
+    let mut preview = Vec::new();
+    let mut preview_rows = 0usize;
+    for batch in reader {
+        let batch =
+            batch.with_context(|| format!("reading matched rows from {}", path.display()))?;
+        rows_matched += batch.num_rows() as u64;
+        if preview_rows < preview_limit {
+            let take = (preview_limit - preview_rows).min(batch.num_rows());
+            preview.push(batch.slice(0, take));
+            preview_rows += take;
+        }
+    }
+    Ok(Some(FileSearchResult {
+        rows_matched,
+        preview,
+    }))
+}
+
 /// Read back and print just the first `preview_limit` matched rows for a
 /// [`TextSearchQuery`] (across all files, not per file), so the result can be
-/// eyeballed the same way as the full-scan path's [`print_row_preview`]. For
-/// each file with at least one match, a Parquet row-selected read (no other
-/// row in that file is ever decoded); files with zero matches are skipped
-/// entirely (per-file pruning) since `try_text_index_query` already
-/// determined they have none. Returns `(rows matched, files actually read)`.
+/// eyeballed the same way as the full-scan path's [`print_row_preview`].
+/// Matched files are read back in parallel (each via its own Parquet
+/// row-selected read -- no other row in that file is ever decoded), since
+/// with many matched files this dominates the query's latency; files with
+/// zero matches are skipped entirely (per-file pruning) since
+/// `try_text_index_query` already determined they have none. Preview rows
+/// are printed afterwards, in the same file order the sequential version
+/// would have used, so the output is deterministic. Returns `(rows matched,
+/// files actually read)`.
 fn run_text_search(
     per_file: &[(PathBuf, BTreeSet<u64>)],
     field: &str,
     preview_limit: usize,
 ) -> Result<(u64, usize)> {
+    let results: Vec<Option<FileSearchResult>> = per_file
+        .par_iter()
+        .map(|(path, row_ids)| read_file_matches(path, row_ids, preview_limit))
+        .collect::<Result<_>>()?;
+
     let mut rows_matched = 0u64;
     let mut files_scanned = 0usize;
-    for (path, row_ids) in per_file {
-        if row_ids.is_empty() {
-            continue;
-        }
+    let mut printed = 0usize;
+    for result in results.into_iter().flatten() {
         files_scanned += 1;
-
-        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
-            .with_context(|| format!("opening parquet reader for {}", path.display()))?;
-        let num_rows = builder.metadata().file_metadata().num_rows() as u64;
-        let reader = builder
-            .with_row_selection(row_selection_from_ids(row_ids, num_rows))
-            .build()
-            .with_context(|| format!("building row-selected reader for {}", path.display()))?;
-
-        for batch in reader {
-            let batch =
-                batch.with_context(|| format!("reading matched rows from {}", path.display()))?;
-            let batch_rows = batch.num_rows() as u64;
-            if rows_matched < preview_limit as u64 {
-                let take = (preview_limit as u64 - rows_matched).min(batch_rows) as usize;
-                print_matched_rows(&batch.slice(0, take), field)?;
+        rows_matched += result.rows_matched;
+        for batch in &result.preview {
+            if printed >= preview_limit {
+                break;
             }
-            rows_matched += batch_rows;
+            let take = (preview_limit - printed).min(batch.num_rows());
+            print_matched_rows(&batch.slice(0, take), field)?;
+            printed += take;
         }
     }
     Ok((rows_matched, files_scanned))
@@ -548,6 +605,7 @@ async fn run_query(
     sql: &str,
     input_files: usize,
     input_rows: u64,
+    text_field: Option<&str>,
 ) -> Result<()> {
     let mut session_config = SessionConfig::new();
     // Render EXPLAIN output as a tree rather than the default indented form.
@@ -608,7 +666,7 @@ async fn run_query(
     progress.finish_and_clear();
 
     let output_rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
-    print_row_preview(&batches, output_rows, 5)?;
+    print_row_preview(&batches, output_rows, 5, text_field)?;
 
     let mut scan_metrics = ScanMetrics::default();
     accept(physical_plan.as_ref(), &mut scan_metrics)
@@ -624,7 +682,19 @@ async fn run_query(
 /// eyeballed the same way as the embedded-index paths' previews (see
 /// `run_text_search`). `total` is `batches`' total row count, already known
 /// to the caller; prints nothing if there are no rows at all.
-fn print_row_preview(batches: &[RecordBatch], total: u64, limit: usize) -> Result<()> {
+///
+/// `text_field` is `Some` when the query is a [`TextSearchQuery`] falling
+/// back to a full scan (its embedded full-text index was missing): rows are
+/// then rendered with [`print_matched_rows`], the same `did`/`time_us`/text
+/// format the indexed path uses, rather than a raw `pretty_format_batches`
+/// dump of every column -- notably the whole-record Variant column, which
+/// prints as unreadable raw bytes.
+fn print_row_preview(
+    batches: &[RecordBatch],
+    total: u64,
+    limit: usize,
+    text_field: Option<&str>,
+) -> Result<()> {
     if total == 0 {
         return Ok(());
     }
@@ -647,10 +717,13 @@ fn print_row_preview(batches: &[RecordBatch], total: u64, limit: usize) -> Resul
         preview.num_rows(),
         format_count(total)
     );
-    println!(
-        "{}",
-        pretty_format_batches(&[preview]).context("formatting preview rows")?
-    );
+    match text_field {
+        Some(field) => print_matched_rows(&preview, field)?,
+        None => println!(
+            "{}",
+            pretty_format_batches(&[preview]).context("formatting preview rows")?
+        ),
+    }
     println!();
     Ok(())
 }
