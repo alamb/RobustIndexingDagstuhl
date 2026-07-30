@@ -28,50 +28,36 @@ wget --continue --timestamping --progress=dot:giga --directory-prefix bsky_json 
 cargo build --release
 ```
 
-The binary is `target/release/rid`; the examples below use
-`cargo run --release --` instead, which builds it if needed.
+The binary is `target/release/rid`
 
-Example:
-
-```bash
-cargo run --release -- ingest \
-  --input file_0001.json.gz \
-  --output /tmp/bsky.parquet
-```
-
-
-## Convert all files to Parquet
+## Step1: Convert all files to Parquet
 
 `--input` also accepts a directory:
 
 ```bash
 mkdir -p bsky
-cargo run --release -- ingest --input bsky_json --output bsky_parquet
+target/release/rid ingest --input bsky_json # writes output to bsky
 ```
 
-```
-[1/100] bsky_json/file_0001.json.gz -> bsky_parquet/file_0001.parquet
+## Step 2: query the Parquet files
 
-Wrote 1000000 rows to bsky_parquet/file_0001.parquet
-File size: 182.77 MB
-Shredded fields: did, time_us, kind, commit.rev, commit.operation, commit.collection, commit.rkey, commit.cid
-...
-
-[100/100] bsky_json/file_0100.json.gz -> bsky_parquet/file_0100.parquet
-...
-
-Wrote 91,000,000 rows across 91 of 100 files to bsky_parquet
+```bash
+target/release/rid query
 ```
 
-A file that fails to ingest (corrupt data, an unsupported edge case, ...) is reported but doesn't
-abort the rest of the batch; the command exits non-zero at the end and lists which file(s) failed.
-On the full 100-file download, 9 currently fail with `JSON format error: EOF while parsing a
-string at line 1 column 65535` — a pre-existing `json_to_variant` limitation unrelated to this
-directory-mode feature (it reproduces on those files individually too), not yet root-caused.
 
-All the other flags (`--shred-fields`, `--limit`, `--batch-size`, `--compression`, ...) apply the
-same way to every input file. If `--input` is a single file, `--output` stays a single file path,
-same as the example above.
+## Ingest with index
+
+
+./target/release/rid ingest --input bsky_json_5 --distinct-index-field kind --output bsky_idx
+
+./target/release/rid query --example 4 --input bsky_idx
+
+
+
+
+
+## Detail: Ingest
 
 ### See which fields can be shredded
 
