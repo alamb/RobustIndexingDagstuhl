@@ -132,6 +132,29 @@ Pass it more than once to index multiple fields. `query`'s `SELECT DISTINCT
 <field> FROM <table>` reads this index back to answer the query without
 scanning any row group data -- see the Query CLI section below.
 
+### Build a full-text index on a field
+
+`--text-index-field` embeds a [tantivy](https://github.com/quickwit-oss/tantivy)
+full-text index over a field's text values into the output Parquet file,
+keyed by `row_id`, using the same offset/length-in-footer embedding as
+`--distinct-index-field`. Unlike that flag, `<field>` is a dotted path
+resolved against the whole-record Variant rather than a known shredded
+field -- the interesting text field in this dataset, `commit.record.text`
+(post text), only exists inside `record`'s evolving, per-collection
+structure. Rows where the path isn't present (e.g. any non-`app.bsky.feed.post`
+row) are simply left out of the index:
+
+```bash
+cargo run --release -- ingest \
+  --input file_0001.json.gz \
+  --output /tmp/bsky.parquet \
+  --text-index-field commit.record.text
+```
+
+Pass it more than once to index multiple fields. `query` reads this index
+back to answer `... LIKE '%term%'` queries with real file- and row-level
+pruning instead of a full scan -- see the Query CLI section below.
+
 ### Other flags
 
 - `--batch-size <N>` — records per Arrow RecordBatch / Parquet write (default 8192)
@@ -283,6 +306,48 @@ normal (unindexed) scan instead, same as any other query. This is currently
 special-cased in `query.rs` rather than going through a general DataFusion
 `TableProvider`/pruning integration -- see `src/index.rs` for the embedding
 format shared with `ingest`.
+
+### Full-text search from an embedded index
+
+If every input file was ingested with `--text-index-field <field>` (see
+above), the exact shape `SELECT * FROM <table> WHERE variant_get(record,
+'<field>', 'Utf8') LIKE '%<term>%'` is answered by searching each file's
+embedded tantivy index for `<term>` (tokenized full-text search, not literal
+substring matching) instead of a full scan: files with zero matches are
+pruned entirely (never opened beyond the footer the index lookup itself
+reads), and files with matches are read back with a Parquet row selection
+covering only the matched rows.
+
+```bash
+cargo run --release -- query --input /tmp/bsky_dir --example 5  # 'text-index-search' -- see --list-examples
+```
+
+```
+Query: SELECT * FROM bsky WHERE variant_get(record, 'commit.record.text', 'Utf8') LIKE '%voucher%'
+
+Served from the embedded full-text index for 'commit.record.text' (term 'voucher') -- zero-match files pruned entirely, matched files read back with a row selection instead of a full scan.
+
+  did=did:plc:pjd43exog5mscgzhwtqgr2zn time_us=1732206355858915 text="...Apothecary helm voucher."
+  ...
+
+Input files: 4
+Input files after pruning: 4
+Rows pruned: 3,999,986
+Input rows: 4,000,000
+Rows scanned: 14
+Rows filtered: 0
+
+Rows returned: 14
+Query latency: 658.00ms
+```
+
+`voucher` was picked (against a 4-file, 4M-row sample) for being selective
+enough to show dramatic pruning: a zero-match term prunes every file and
+answers in ~12ms, versus several seconds for the equivalent full DataFusion
+scan. As with `SELECT DISTINCT`, this is deliberately as strict as that
+shape -- extra `WHERE` clauses fall through to a normal scan rather than
+being silently ignored -- and falls back the same way if any input file is
+missing the index.
 
 ## REPL
 

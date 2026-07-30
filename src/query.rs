@@ -19,8 +19,18 @@
 //! file has a `distinct_values` index embedded for that field (see
 //! `ingest --distinct-index-field` and `../index.rs`), it's answered
 //! straight from those embedded indexes -- no row group data (or even a
-//! DataFusion session) is touched at all. Anything else falls through to
-//! the normal DataFusion path above.
+//! DataFusion session) is touched at all.
+//!
+//! `SELECT * FROM <table> WHERE variant_get(record, '<field>', 'Utf8') LIKE
+//! '%<term>%'` is special-cased the same way: if every input file has a
+//! `full_text` index embedded for that field (`ingest --text-index-field`),
+//! each file's embedded tantivy index is searched for `row_id`s matching
+//! `term` (tokenized full-text search, not literal substring matching), and
+//! that drives real predicate pushdown -- files with zero matches are
+//! skipped entirely (never opened beyond the footer read the index lookup
+//! itself does), and files with matches are read back with a Parquet
+//! `RowSelection` covering only those `row_id`s, so no unmatched row is ever
+//! decoded. Anything else falls through to the normal DataFusion path above.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -29,6 +39,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use arrow::array::{Array, Int64Array, RecordBatch, StringArray};
+use arrow::datatypes::DataType;
 use clap::Args;
 use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::util::pretty::pretty_format_batches;
@@ -45,10 +57,11 @@ use datafusion_variant::{
     VariantObjectKeys, VariantPretty, VariantToJsonUdf,
 };
 use indicatif::{ProgressBar, ProgressStyle};
-use parquet::arrow::arrow_reader::ArrowReaderMetadata;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 
 use crate::index;
+use crate::ingest::get_shred_path;
 
 /// Name of the top-level Variant column `ingest` writes each record into.
 const VARIANT_COLUMN: &str = "record";
@@ -147,6 +160,39 @@ pub fn run(args: QueryArgs) -> Result<()> {
         }
     }
 
+    if let Some(search) = parse_text_search(&sql, &args.table) {
+        let start = Instant::now();
+        match try_text_index_query(&files, &search.field, &search.term)? {
+            Some(per_file) => {
+                println!("Query: {sql}\n");
+                println!(
+                    "Served from the embedded full-text index for '{}' (term '{}') -- \
+                     zero-match files pruned entirely, matched files read back with a \
+                     row selection instead of a full scan.\n",
+                    search.field, search.term
+                );
+                let (rows_matched, files_scanned) =
+                    run_text_search(&per_file, &search.field)?;
+                println!();
+                print_text_index_report(
+                    input_files,
+                    files_scanned,
+                    input_rows,
+                    rows_matched,
+                    start.elapsed(),
+                );
+                return Ok(());
+            }
+            None => {
+                println!(
+                    "No embedded full-text index for '{}' on all {input_files} input \
+                     file(s) -- falling back to a full scan.\n",
+                    search.field
+                );
+            }
+        }
+    }
+
     // DataFusion's own Parquet schema inference (used by `CREATE EXTERNAL
     // TABLE`/`ListingTable`) drops the custom Arrow extension type metadata
     // that marks the `record` column as a Variant, so `variant_get` can't
@@ -230,6 +276,13 @@ fn example_queries(table: &str) -> Vec<(&'static str, String)> {
             "distinct-kind",
             format!("SELECT DISTINCT kind FROM {table}"),
         ),
+        (
+            "text-index-search",
+            format!(
+                "SELECT * FROM {table} \
+                 WHERE variant_get({col}, 'commit.record.text', 'Utf8') LIKE '%voucher%'"
+            ),
+        ),
     ]
 }
 
@@ -282,6 +335,161 @@ fn print_index_report(input_files: usize, input_rows: u64, rows_returned: usize,
     println!("Rows filtered: {}", format_count(0));
     println!();
     println!("Rows returned: {}", format_count(rows_returned as u64));
+    println!("Query latency: {elapsed:.2?}");
+}
+
+/// A recognized `SELECT * FROM <table> WHERE variant_get(record, '<field>',
+/// 'Utf8') LIKE '%<term>%'` query -- the one shape [`parse_text_search`]
+/// recognizes as eligible for the embedded full-text index.
+struct TextSearchQuery {
+    field: String,
+    term: String,
+}
+
+/// Recognize the exact shape `SELECT * FROM <table> WHERE
+/// variant_get(record, '<field>', 'Utf8') LIKE '%<term>%'` (optionally with
+/// a trailing `;`), so it can be served from an embedded full-text index
+/// instead of a normal scan. Deliberately as strict as [`parse_select_distinct`]
+/// -- anything else (extra `AND` clauses, a different predicate shape
+/// entirely, ...) returns `None` and falls through to the regular DataFusion
+/// path, rather than silently ignoring predicates it can't push down.
+fn parse_text_search(sql: &str, table: &str) -> Option<TextSearchQuery> {
+    let cleaned = sql.trim().trim_end_matches(';').trim();
+
+    let prefix = format!("variant_get({VARIANT_COLUMN}, '");
+    let after_prefix = &cleaned[cleaned.find(&prefix)?..][prefix.len()..];
+    let mid = "', 'Utf8') LIKE '%";
+    let mid_pos = after_prefix.find(mid)?;
+    let field = &after_prefix[..mid_pos];
+    let after_mid = &after_prefix[mid_pos + mid.len()..];
+    let term_end = after_mid.find('%')?;
+    let term = &after_mid[..term_end];
+    if field.is_empty() || term.is_empty() {
+        return None;
+    }
+
+    let expected = format!(
+        "SELECT * FROM {table} WHERE variant_get({VARIANT_COLUMN}, '{field}', 'Utf8') LIKE '%{term}%'"
+    );
+    if !cleaned.eq_ignore_ascii_case(&expected) {
+        return None;
+    }
+    Some(TextSearchQuery {
+        field: field.to_string(),
+        term: term.to_string(),
+    })
+}
+
+/// Try to answer a [`TextSearchQuery`] purely from each input file's
+/// embedded full-text index: for each file, the matching `row_id`s (empty if
+/// none). Returns `None` if any input file is missing the index for `field`,
+/// so the caller can fall back to a normal scan.
+fn try_text_index_query(
+    files: &[PathBuf],
+    field: &str,
+    term: &str,
+) -> Result<Option<Vec<(PathBuf, BTreeSet<u64>)>>> {
+    let mut per_file = Vec::with_capacity(files.len());
+    for file in files {
+        match index::search_text_index(file, field, term)? {
+            Some(row_ids) => per_file.push((file.clone(), row_ids)),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(per_file))
+}
+
+/// Build a Parquet `RowSelection` covering just `row_ids` out of a file with
+/// `num_rows` rows total, so the Arrow reader decodes only those rows.
+/// `row_ids` are physical row indices (0-based, in file order) -- exactly
+/// what `ingest` assigns as each row's `row_id` column.
+fn row_selection_from_ids(row_ids: &BTreeSet<u64>, num_rows: u64) -> RowSelection {
+    let mut selectors = Vec::new();
+    let mut cursor = 0u64;
+    for &id in row_ids {
+        if id > cursor {
+            selectors.push(RowSelector::skip((id - cursor) as usize));
+        }
+        selectors.push(RowSelector::select(1));
+        cursor = id + 1;
+    }
+    if cursor < num_rows {
+        selectors.push(RowSelector::skip((num_rows - cursor) as usize));
+    }
+    RowSelection::from(selectors)
+}
+
+/// Read back and print just the matched rows for a [`TextSearchQuery`]: for
+/// each file with at least one match, a Parquet row-selected read (no other
+/// row in that file is ever decoded); files with zero matches are skipped
+/// entirely (per-file pruning) since `try_text_index_query` already
+/// determined they have none. Returns `(rows matched, files actually read)`.
+fn run_text_search(per_file: &[(PathBuf, BTreeSet<u64>)], field: &str) -> Result<(u64, usize)> {
+    let mut rows_matched = 0u64;
+    let mut files_scanned = 0usize;
+    for (path, row_ids) in per_file {
+        if row_ids.is_empty() {
+            continue;
+        }
+        files_scanned += 1;
+
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+            .with_context(|| format!("opening parquet reader for {}", path.display()))?;
+        let num_rows = builder.metadata().file_metadata().num_rows() as u64;
+        let reader = builder
+            .with_row_selection(row_selection_from_ids(row_ids, num_rows))
+            .build()
+            .with_context(|| format!("building row-selected reader for {}", path.display()))?;
+
+        for batch in reader {
+            let batch = batch.with_context(|| format!("reading matched rows from {}", path.display()))?;
+            rows_matched += batch.num_rows() as u64;
+            print_matched_rows(&batch, field)?;
+        }
+    }
+    Ok((rows_matched, files_scanned))
+}
+
+/// Print one row-selected batch of matched rows: `did`, `time_us`, and the
+/// indexed field's text, extracted from the whole-record Variant the same
+/// way `ingest` does when building the index.
+fn print_matched_rows(batch: &RecordBatch, field: &str) -> Result<()> {
+    let did = batch.column_by_name("did").and_then(|c| c.as_any().downcast_ref::<StringArray>());
+    let time_us = batch.column_by_name("time_us").and_then(|c| c.as_any().downcast_ref::<Int64Array>());
+    let record = batch.column_by_name(VARIANT_COLUMN).context("matched batch missing 'record' column")?;
+    let text = get_shred_path(record, field, &DataType::Utf8)?;
+    let text = text.as_any().downcast_ref::<StringArray>().context("expected Utf8 text values")?;
+
+    for i in 0..batch.num_rows() {
+        let did = did.filter(|a| a.is_valid(i)).map(|a| a.value(i)).unwrap_or("");
+        let time_us = time_us.filter(|a| a.is_valid(i)).map(|a| a.value(i)).unwrap_or(0);
+        let text = if text.is_valid(i) { text.value(i) } else { "" };
+        println!("  did={did} time_us={time_us} text={text:?}");
+    }
+    Ok(())
+}
+
+/// Report for a text-search query served from the embedded full-text index:
+/// files with zero matches are pruned entirely (never opened beyond the
+/// footer the index lookup itself reads); files with matches are read back
+/// with a row selection, so rows scanned == rows returned. Shaped like
+/// `print_report`'s output so the two are directly comparable.
+fn print_text_index_report(
+    input_files: usize,
+    files_scanned: usize,
+    input_rows: u64,
+    rows_matched: u64,
+    elapsed: Duration,
+) {
+    println!("Input files: {}", format_count(input_files as u64));
+    println!("Input files after pruning: {}", format_count(files_scanned as u64));
+    println!("Rows pruned: {}", format_count(input_rows.saturating_sub(rows_matched)));
+    println!("Input rows: {}", format_count(input_rows));
+    println!("Rows scanned: {}", format_count(rows_matched));
+    println!("Rows filtered: {}", format_count(0));
+    println!();
+    println!("Rows returned: {}", format_count(rows_matched));
     println!("Query latency: {elapsed:.2?}");
 }
 
